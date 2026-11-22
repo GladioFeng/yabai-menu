@@ -276,6 +276,23 @@ final class NativeRefreshTests: XCTestCase {
         await client.stop()
     }
 
+    func testMouseUpNotifiesFloatingDragOnlyAfterRelease() {
+        let backend = Backend()
+        var down = true
+        let client = client(backend, leftButtonDown: { down })
+        var releases = 0
+        client.onMouseUp = { releases += 1 }
+        client.resumeDeferredAfterMouseUp()
+        XCTAssertEqual(releases, 0)
+        down = false
+        client.resumeDeferredAfterMouseUp()
+        XCTAssertEqual(releases, 1)
+        down = true
+        client.resumeDeferredAfterMouseUp()
+        XCTAssertEqual(releases, 1)
+        XCTAssertTrue(backend.calls.isEmpty, "A bar release notification must not start a query itself")
+    }
+
     func testHeldLeftButtonOutlastsCapAndMergesFocusWithWindowsOnRelease() async {
         let backend = Backend()
         var down = false
@@ -402,6 +419,65 @@ final class NativeRefreshTests: XCTestCase {
             XCTAssertEqual(backend.queryCalls.count, full ? 3 : 1)
             await client.stop()
         }
+    }
+
+    func testCompletedWindowChangesRefreshPromptlyWithoutBypassingMouseHold() async throws {
+        let backend = Backend()
+        backend.windows[1]["app"] = "Second App"
+        let notification = "test.native.\(UUID().uuidString)"
+        var handlers: [String: () -> Void] = [:]
+        var down = false
+        let client = YabaiClient(path: "/fixture/yabai", notification: notification, run: backend.run,
+            register: { name, handler in handlers[name] = handler; return 0 }, windowEvents: nil,
+            frontmostPID: { backend.foreground }, leftButtonDown: { down })
+        await start(client)
+
+        let notify = try XCTUnwrap(handlers[notification])
+        for event in ["window_minimized", "window_deminimized"] {
+            let registration = try XCTUnwrap(backend.calls.first { $0.contains("event=\(event)") })
+            XCTAssertTrue(registration.contains("action=/usr/bin/notifyutil -p \(notification)"))
+        }
+        let routine = try XCTUnwrap(handlers[notification + ".events"])
+        var settings = AppSettings()
+        settings.spaceScope = .all
+        settings.showSpaceIcons = true
+        func icons(in space: Int) -> [Int]? {
+            client.snapshot.flatMap { WidgetContent(snapshot: $0, settings: settings)
+                .groups.first { $0.space.index == space }?.windows.map(\.id) }
+        }
+        XCTAssertEqual(icons(in: 1), [10, 11])
+        var updates = 0
+        client.onUpdate = { _, _ in updates += 1 }
+        backend.calls.removeAll()
+        backend.windows[1]["is-minimized"] = true
+        down = true
+        routine()
+        notify()
+        try? await Task.sleep(nanoseconds: 70_000_000)
+        XCTAssertTrue(backend.queryCalls.isEmpty)
+        XCTAssertEqual(updates, 0)
+        down = false
+        client.resumeDeferredAfterMouseUp()
+        await waitFor({ icons(in: 1) == [10] }, timeout: 0.18)
+        XCTAssertEqual(updates, 1)
+        XCTAssertEqual(backend.queryCalls.count, 3)
+
+        backend.calls.removeAll()
+        backend.windows[1]["is-minimized"] = false
+        notify()
+        await waitFor({ icons(in: 1) == [10, 11] }, timeout: 0.2)
+        XCTAssertEqual(updates, 2)
+        XCTAssertEqual(backend.queryCalls.count, 3)
+
+        backend.calls.removeAll()
+        backend.windows[0]["space"] = 2
+        backend.windows[0]["display"] = 2
+        notify() // The skhd hook posts this after a successful cross-Space move.
+        await waitFor({ icons(in: 1) == [11] && icons(in: 2) == [10] }, timeout: 0.2)
+        XCTAssertEqual(client.snapshot?.spaces.first { $0.index == 2 }?.windows?.contains(10), true)
+        XCTAssertEqual(updates, 3)
+        XCTAssertEqual(backend.queryCalls.count, 3)
+        await client.stop()
     }
 
     func testActivationIsNotLostWhenItsAXWindowIsUnmanaged() async {

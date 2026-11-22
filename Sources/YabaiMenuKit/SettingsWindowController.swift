@@ -263,7 +263,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         previewContainer.addSubview(richPreview)
         let appearance = NSStackView(views: [previewHint, previewContainer, NSBox.separator(), grid, appearanceNote])
         let spacesNote = NSTextField(wrappingLabelWithString: "Current Space marks each display's visible Space, even with no background. This display only also works in Menu bar placement. Left-click a Space/app to select it; right-click for management, the full menu and settings. Invalid regex patterns match nothing.")
-        let processNote = NSTextField(wrappingLabelWithString: "Process is optional. Both views show window layout and sticky state inside Spaces. Space layout describes the desktop; window layout describes the focused window. Hidden and minimized windows stay available for recovery.")
+        let processNote = NSTextField(wrappingLabelWithString: "Process is optional. Both views show window layout and sticky state inside Spaces. Space layout describes the desktop; window layout describes the focused window. Hidden and minimized windows are omitted from the bar; recover them from the full menu.")
         for note in [spacesNote, processNote] { note.font = .systemFont(ofSize: 11); note.textColor = .secondaryLabelColor; note.widthAnchor.constraint(equalToConstant: 464).isActive = true }
         let colorNote = NSTextField(wrappingLabelWithString: "Space background, name and divider colors are independent. Set Unfocused bg to 0% for transparent inactive Spaces. Picking a preset replaces the color overrides; later edits customize that preset.")
         colorNote.font = .systemFont(ofSize: 11); colorNote.textColor = .secondaryLabelColor

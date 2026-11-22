@@ -39,8 +39,12 @@ struct WidgetContent {
             return settings.spaceScope != .focusedDisplay || localDisplay == nil || owner == localDisplay
         }
         let accepted = snapshot.windows.filter { ($0.subrole == nil || ($0.subrole != "" && $0.subrole != "AXDialog")) && onSelectedDisplay($0) }
-        // Sticky helpers can remain registered after being ordered out.
-        let visible = accepted.filter { !$0.hidden && !$0.minimized && (!$0.sticky || $0.visible != false) }
+        let visibleSpaces = Set(snapshot.spaces.filter(\.visible).map(\.index))
+        // Inactive Spaces also report is-visible=false; only reject ordered-out windows on visible Spaces.
+        let visible = accepted.filter {
+            !$0.hidden && !$0.minimized &&
+            ($0.visible != false || (!$0.sticky && !visibleSpaces.contains($0.space)))
+        }
         let grouped = Dictionary(grouping: visible, by: \.space)
         groups = snapshot.spaces.compactMap { space in
             guard settings.spaceScope != .hidden,
@@ -60,15 +64,15 @@ struct WidgetContent {
         sticky = settings.separateSticky && settings.spaceScope != .hidden ? deduplicate(visible.filter(\.sticky)) : []
         let windows: [Window]
         switch settings.windowScope {
-        case .all: windows = accepted
+        case .all: windows = visible
         case .currentSpace:
             if let space = activeSpace {
-                windows = accepted.filter { window in
+                windows = visible.filter { window in
                     let owner = window.display ?? snapshot.spaces.first(where: { $0.index == window.space })?.display
                     return window.space == space.index || (window.focused && window.sticky && (owner == nil || owner == space.display))
                 }
             } else { windows = [] }
-        case .focused: windows = accepted.filter(\.focused)
+        case .focused: windows = visible.filter(\.focused)
         case .hidden: windows = []
         }
         process = windows.enumerated().sorted {

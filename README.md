@@ -72,7 +72,7 @@ Mint adds soft green Space backgrounds, and Sky adds soft blue backgrounds. Both
 
 Top and floating bars default to a rounded glass backdrop with a subtle border and native window shadow. **Glass tint** changes only the background; **Window opacity** also fades text and icons. Solid stays opaque, and macOS Reduce Transparency uses a solid backdrop. Padding adds to content height. **None** removes the backdrop and its shadow. Latte uses its dark text color for all Space names; the current Space remains distinguished by its background and focus marker. The preview shows the backdrop and spacing; the window shadow is visible on the actual bar.
 
-Space exclusions match the full app name or Space label; title exclusions match substrings. Regex mode ignores invalid patterns. Empty-space detection uses actual visible occupancy before icon exclusions; focused and visible Spaces are retained. The separate sticky group is deduplicated independently. When duplicate apps are collapsed, the focused window represents its app. Process keeps hidden/minimized windows, while Space icon groups omit them. The full menu remains unfiltered.
+Space exclusions match the full app name or Space label; title exclusions match substrings. Regex mode ignores invalid patterns. Empty-space detection uses actual visible occupancy before icon exclusions; focused and visible Spaces are retained. The separate sticky group is deduplicated independently. When duplicate apps are collapsed, the focused window represents its app. Both Process and Space icon groups omit hidden/minimized windows and windows ordered out on a visible Space. Windows on inactive Spaces retain their icons. The full menu remains unfiltered for recovery.
 
 ## Reading and using the menu bar
 

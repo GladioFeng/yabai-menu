@@ -599,6 +599,54 @@ final class DisplayTests: XCTestCase {
         XCTAssertEqual(host.panel.level, .floating)
     }
 
+    func testFloatingBarDockEdgesPersistWithoutMovingLegacyPositions() throws {
+        guard ProcessInfo.processInfo.environment["YABAI_MENU_UI_TESTS"] == "1" else { throw XCTSkip("AppKit session required") }
+        _ = NSApplication.shared
+        let full = NSRect(x: -1200, y: -200, width: 1200, height: 900)
+        for edge in ["bottom", "left", "right", "unreserved"] {
+            let visible = edge == "bottom" ? NSRect(x: -1200, y: -120, width: 1200, height: 796) :
+                          edge == "left" ? NSRect(x: -1120, y: -200, width: 1120, height: 876) :
+                          edge == "right" ? NSRect(x: -1200, y: -200, width: 1120, height: 876) :
+                                            NSRect(x: -1200, y: -200, width: 1200, height: 876)
+            let screen = BarScreen(id: 101, index: 1, key: edge, visibleFrame: visible, screenFrame: full)
+            let suite = "test.yabai-menu.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set([edge: ["x": 0.4, "y": 0.7, "boundsVersion": 2]], forKey: "floatingPositions")
+            let bars = FloatingBars(defaults: defaults, screens: { _ in [screen] })
+            defer { bars.close() }
+            var settings = AppSettings(); settings.placement = .floating
+            settings.showSpaceIcons = false; settings.windowScope = .hidden
+            let snapshot = try state()
+            func update(_ target: FloatingBars) { target.update(snapshot, settings: settings, status: ConnectionStatus(mode: .live), icon: { _ in nil }, menu: { _ in nil }, select: { _ in }) }
+            update(bars)
+            let host = try XCTUnwrap(bars.hosts[101])
+            let legacy = screen.frame(size: host.panel.frame.size, position: NSPoint(x: 0.4, y: 0.7), includingMenuBar: true)
+            XCTAssertEqual(host.panel.frame.minX, legacy.minX, accuracy: 1, "AppKit aligns panel origins to screen pixels")
+            XCTAssertEqual(host.panel.frame.minY, legacy.minY, accuracy: 1)
+            let position = edge == "bottom" || edge == "unreserved" ? NSPoint(x: 0.5, y: 0) : NSPoint(x: edge == "left" ? 0 : 1, y: 0.5)
+            let goal = screen.frame(size: host.panel.frame.size, position: position, includingDock: true)
+            host.handle.beginDrag(at: .zero)
+            host.handle.drag(to: NSPoint(x: goal.minX - host.panel.frame.minX, y: goal.minY - host.panel.frame.minY))
+            host.handle.endDrag()
+            XCTAssertEqual(host.panel.frame.minX, goal.minX, accuracy: 1)
+            XCTAssertEqual(host.panel.frame.minY, goal.minY, accuracy: 1)
+            let dragged = host.panel.frame
+            XCTAssertEqual(host.panel.level.rawValue, Int(CGWindowLevelForKey(.dockWindow)) + 1)
+            update(bars)
+            XCTAssertEqual(host.panel.frame, dragged)
+            let saved = try XCTUnwrap(defaults.dictionary(forKey: "floatingPositions")?[edge] as? [String: Double])
+            XCTAssertEqual(saved["boundsVersion"], 3)
+            let restored = FloatingBars(defaults: defaults, screens: { _ in [screen] })
+            defer { restored.close() }
+            update(restored)
+            XCTAssertEqual(restored.hosts[101]?.panel.frame, dragged)
+            settings.placement = .docked; update(bars)
+            XCTAssertEqual(host.panel.frame.maxY, visible.maxY - 8)
+            XCTAssertEqual(host.panel.level, .floating)
+        }
+    }
+
     func testFloatingBarReachesActualScreenMenuStrip() throws {
         guard ProcessInfo.processInfo.environment["YABAI_MENU_UI_TESTS"] == "1" else { throw XCTSkip("AppKit session required") }
         _ = NSApplication.shared
@@ -874,6 +922,103 @@ final class DisplayTests: XCTestCase {
         handle.mouseUp(with: try event(.leftMouseUp, NSPoint(x: 300, y: 300)))
         XCTAssertEqual(panel.frame.origin, NSPoint(x: 250, y: 218))
         XCTAssertEqual(saves, 1)
+    }
+
+    private func settleServerFrame(_ panel: NSWindow, at origin: NSPoint) async -> Bool {
+        // A synthetic setFrame needs an AppKit run-loop turn before WindowServer sees it.
+        for _ in 0..<100 {
+            if let number = CGWindowID(exactly: panel.windowNumber),
+               let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, number) as? [[String: Any]],
+               let dictionary = list.first?[kCGWindowBounds as String] as? [String: Any],
+               let frame = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
+               let top = NSScreen.screens.first?.frame.maxY,
+               abs(frame.minX - origin.x) <= 1, abs(top - frame.maxY - origin.y) <= 1 { return true }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return false
+    }
+
+    func testNativeDragFinishesOnceAndReleasesDetachedHandle() async throws {
+        guard ProcessInfo.processInfo.environment["YABAI_MENU_UI_TESTS"] == "1" else { throw XCTSkip("AppKit session required") }
+        _ = NSApplication.shared
+        let panel = FloatingBarPanel(contentRect: NSRect(x: 200, y: 200, width: 160, height: 40), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
+        let handle = BarDragHandle(frame: NSRect(x: 0, y: 0, width: 20, height: 40))
+        panel.contentView?.addSubview(handle)
+        var saves = 0, finishes = 0
+        handle.didDrag = { saves += 1 }
+        handle.didEndInteraction = { finishes += 1 }
+        handle.beginDrag(at: .zero, native: true)
+        panel.orderFrontRegardless()
+        panel.setFrameOrigin(NSPoint(x: 260, y: 240))
+        let ready = await settleServerFrame(panel, at: NSPoint(x: 260, y: 240))
+        XCTAssertTrue(ready, "The test window must reach WindowServer before native release")
+        guard ready else { return }
+        handle.finishNativeDrag()
+        XCTAssertFalse(handle.isDragging)
+        XCTAssertEqual(panel.frame.minX, 260, accuracy: 1)
+        XCTAssertEqual(panel.frame.minY, 240, accuracy: 1)
+        XCTAssertEqual(saves, 1)
+        XCTAssertEqual(finishes, 1)
+        handle.finishNativeDrag()
+        XCTAssertEqual(saves, 1, "View and mouse-up monitor must not save twice")
+        XCTAssertEqual(finishes, 1)
+        handle.beginDrag(at: .zero, native: true)
+        handle.finishNativeDrag()
+        XCTAssertEqual(saves, 1, "A click alone must not change position persistence")
+        XCTAssertEqual(finishes, 2)
+        handle.locked = true
+        handle.beginDrag(at: .zero, native: true)
+        XCTAssertFalse(handle.isDragging)
+        handle.finishNativeDrag()
+        XCTAssertEqual(finishes, 2)
+        handle.locked = false
+        handle.beginDrag(at: .zero, native: true)
+        handle.removeFromSuperview()
+        handle.finishNativeDrag()
+        XCTAssertFalse(handle.isDragging, "Closing a host must release native tracking")
+        XCTAssertEqual(saves, 1)
+        XCTAssertEqual(finishes, 3)
+    }
+
+    func testNativeDragKeepsDockPositionAfterRefreshAndRestore() async throws {
+        guard ProcessInfo.processInfo.environment["YABAI_MENU_UI_TESTS"] == "1" else { throw XCTSkip("AppKit session required") }
+        _ = NSApplication.shared
+        let physical = try XCTUnwrap(NSScreen.screens.first)
+        let screen = BarScreen(id: 101, index: 1, key: "native-dock", visibleFrame: physical.visibleFrame, screenFrame: physical.frame)
+        let suite = "test.yabai-menu.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bars = FloatingBars(defaults: defaults, screens: { _ in [screen] })
+        defer { bars.close() }
+        var settings = AppSettings(); settings.placement = .floating
+        settings.showSpaceIcons = false; settings.windowScope = .hidden
+        let snapshot = try state()
+        func update(_ target: FloatingBars) { target.update(snapshot, settings: settings, status: ConnectionStatus(mode: .live), icon: { _ in nil }, menu: { _ in nil }, select: { _ in }) }
+        update(bars)
+        bars.onDragFinished = { update(bars) }
+        let host = try XCTUnwrap(bars.hosts[101])
+        let goal = screen.frame(size: host.panel.frame.size, position: NSPoint(x: 0.5, y: 0), includingDock: true)
+        host.handle.beginDrag(at: .zero, native: true)
+        host.panel.setFrameOrigin(goal.origin)
+        let ready = await settleServerFrame(host.panel, at: goal.origin)
+        XCTAssertTrue(ready, "The Dock fixture must reach WindowServer before native release")
+        guard ready else { return }
+        bars.finishNativeDrags()
+        XCTAssertFalse(host.handle.isDragging)
+        XCTAssertEqual(host.panel.frame.minX, goal.minX, accuracy: 1)
+        XCTAssertEqual(host.panel.frame.minY, screen.screenFrame.minY, accuracy: 1)
+        XCTAssertEqual(host.panel.level.rawValue, Int(CGWindowLevelForKey(.dockWindow)) + 1)
+        let saved = try XCTUnwrap(defaults.dictionary(forKey: "floatingPositions")?[screen.key] as? [String: Double])
+        XCTAssertEqual(saved["boundsVersion"], 3, "Native dragging must keep build59 full-screen bounds")
+        let settled = host.panel.frame
+        update(bars)
+        XCTAssertEqual(host.panel.frame, settled)
+        let restored = FloatingBars(defaults: defaults, screens: { _ in [screen] })
+        defer { restored.close() }
+        update(restored)
+        XCTAssertEqual(restored.hosts[101]?.panel.frame, settled)
     }
 
     func testBackdropMaskReuseAndPaletteAppearance() {

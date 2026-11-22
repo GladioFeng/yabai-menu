@@ -694,8 +694,7 @@ final class MenuTests: XCTestCase {
                            "The same app's real sticky window must remain available after deduplication")
         }
         settings.windowScope = .all
-        XCTAssertEqual(WidgetContent(snapshot: try snapshot([auxiliary]), settings: settings).process.map(\.id), [791],
-                       "The all-window recovery view retains accepted windows independently of Space icons")
+        XCTAssertTrue(WidgetContent(snapshot: try snapshot([auxiliary]), settings: settings).process.isEmpty)
     }
 
     func testStickyVisibilityPreservesOtherSpaceIconsAndWindowRecovery() throws {
@@ -710,8 +709,31 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(content.sticky.map(\.id), [1], "An omitted visibility field remains compatible")
         XCTAssertEqual(content.groups.flatMap { $0.windows.map(\.id) }, [2],
                        "Non-sticky windows on another Space must keep their app icons")
-        XCTAssertEqual(Set(content.process.map(\.id)), Set([1, 2, 3, 4]),
-                       "Hidden and minimized windows remain available for recovery")
+        XCTAssertEqual(Set(content.process.map(\.id)), Set([1, 2]),
+                       "Hidden and minimized windows belong in the full menu, not the bar")
+    }
+
+    func testClosedWindowsOnBothVisibleDisplaysAreOmittedBeforeDeduplication() throws {
+        var closed = window(1, focus: true); closed["is-visible"] = false
+        var real = window(2); real["app"] = "App 1"; real["is-visible"] = true
+        var otherDisplay = window(3, space: 4); otherDisplay["is-visible"] = false
+        var otherSpace = window(4, space: 2); otherSpace["is-visible"] = false
+        var secondVisible = space(4); secondVisible["is-visible"] = true
+        let state = try snapshot([closed, real, otherDisplay, otherSpace, window(5),
+                                  window(6, hidden: true), window(7, minimized: true)],
+                                 spaces: [space(1, focus: true), space(2), secondVisible])
+        var settings = AppSettings(); settings.spaceScope = .all
+        for scope in [AppSettings.WindowScope.all, .currentSpace, .focused] {
+            settings.windowScope = scope
+            let content = WidgetContent(snapshot: state, settings: settings)
+            XCTAssertEqual(Set(content.groups.flatMap { $0.windows.map(\.id) }), Set([2, 4, 5]))
+            XCTAssertEqual(Set(content.process.map(\.id)), scope == .all ? Set([2, 4, 5]) : scope == .currentSpace ? Set([2, 5]) : [])
+        }
+        var restored = closed; restored["is-visible"] = true
+        settings.windowScope = .focused
+        let reopened = WidgetContent(snapshot: try snapshot([restored]), settings: settings)
+        XCTAssertEqual(reopened.groups.flatMap { $0.windows.map(\.id) }, [1])
+        XCTAssertEqual(reopened.process.map(\.id), [1])
     }
 
     func testWidgetFilteringAndProcessSemantics() throws {
@@ -732,7 +754,7 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(content.groups[0].windows.map(\.id), [1])
         XCTAssertTrue(content.groups[1].windows.isEmpty, "A sticky occupant keeps the Space even when its icon moves to the pinned group")
         XCTAssertEqual(content.sticky.map(\.id), [3])
-        XCTAssertEqual(content.process.map(\.id), [1, 2, 5], "Process keeps minimized windows; AXDialog is omitted from widgets")
+        XCTAssertEqual(content.process.map(\.id), [1, 2], "Minimized windows and AXDialog are omitted from widgets")
         settings.exclusions = "App 1, Read, "
         content = WidgetContent(snapshot: state, settings: settings)
         XCTAssertEqual(content.groups.map { $0.space.index }, [1, 3])
@@ -749,7 +771,7 @@ final class MenuTests: XCTestCase {
         settings.hideDuplicateApps = false
         XCTAssertEqual(WidgetContent(snapshot: state, settings: settings).groups[0].windows.map(\.id), [2])
         settings.windowScope = .all
-        XCTAssertTrue(WidgetContent(snapshot: state, settings: settings).process.contains { $0.hidden })
+        XCTAssertFalse(WidgetContent(snapshot: state, settings: settings).process.contains { $0.hidden || $0.minimized })
         settings.windowScope = .currentSpace
         let noFocus = try snapshot([window(9, space: 99, focus: true, sticky: true)], spaces: [space(1)])
         XCTAssertTrue(WidgetContent(snapshot: noFocus, settings: settings).process.isEmpty)

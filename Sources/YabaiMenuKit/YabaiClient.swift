@@ -32,6 +32,7 @@ final class YabaiClient {
 
     let path: String
     var onUpdate: ((Snapshot?, ConnectionStatus) -> Void)?
+    var onMouseUp: (() -> Void)?
     private(set) var snapshot: Snapshot?
     private(set) var status = ConnectionStatus()
     private let run: Runner
@@ -63,6 +64,7 @@ final class YabaiClient {
     private struct DeferredFocus { var id: Int?; var native = false; var activation = false }
     private var deferredFocus: DeferredFocus?
     private var deferredScope: RefreshScope?
+    private var deferredWindowChange = false
     static let quietPeriod: UInt64 = 300_000_000
     static let maxDeferral: UInt64 = 3_000_000_000
     // Covered by AX focus events and NSWorkspace Space notifications when Accessibility is available.
@@ -147,7 +149,10 @@ final class YabaiClient {
                 Task { @MainActor in self?.handleAppNotification(note) }
             }
             observers.append((workspace, activation))
-            for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+            observe(workspace, NSWorkspace.activeSpaceDidChangeNotification) { [weak self] in
+                self?.deferRefresh(.full, windowChange: true)
+            }
+            for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                          NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
                 observe(workspace, name) { [weak self] in self?.scheduleRefresh() }
             }
@@ -224,6 +229,7 @@ final class YabaiClient {
     private func invalidateRefresh() {
         quietTask?.cancel(); quietTask = nil
         deferredFocus = nil; deferredScope = nil; deferredSince = nil
+        deferredWindowChange = false
         deferredPublication = false
         resolvingDeferredFocus = false
         refreshTask?.cancel(); refreshTask = nil
@@ -290,11 +296,15 @@ final class YabaiClient {
                 tokens.forEach { notify_cancel($0) }
                 tokens.removeAll()
                 focusToken = nil
-                if let token = register(notification, { [weak self] in self?.scheduleRefresh() }) {
+                let windowChanged: () -> Void = { [weak self] in self?.deferRefresh(.full, windowChange: true) }
+                if let token = register(notification, windowChanged) {
                     tokens.append(token)
                     notificationsReady = true
                 }
                 else { eventError = "Cannot receive refresh notifications. Use Check Connection to retry." }
+                if let token = register(notification + ".events", { [weak self] in self?.scheduleRefresh() }) {
+                    tokens.append(token)
+                } else { notificationsReady = false }
                 if let token = register(notification + ".displays", { [weak self] in self?.displayConfigurationChanged() }) {
                     tokens.append(token)
                 } else { notificationsReady = false; eventError = "Cannot receive display notifications." }
@@ -307,7 +317,7 @@ final class YabaiClient {
                     tokens.append(token)
                 } else if windowEvents?.supportsTitles == false { notificationsReady = false }
                 // Existing a-bar/skhd hooks already announce layout, float and cross-Space changes.
-                if listenForABar, let token = register("user.uid.\(getuid()).com.jeantinland.a-bar.yabai", { [weak self] in self?.scheduleRefresh() }) {
+                if listenForABar, let token = register("user.uid.\(getuid()).com.jeantinland.a-bar.yabai", windowChanged) {
                     tokens.append(token)
                 }
             }
@@ -328,14 +338,17 @@ final class YabaiClient {
                     }
                 }
                 for event in Self.events.filter({ !replaced.contains($0) }) + (titleFallback ? ["window_title_changed"] : []) {
-                    let channel = Self.topologyEvents.contains(event) ? notification + ".displays" : notification
                     let action: String
-                    if event == "window_focused", focusToken != nil {
+                    if Self.topologyEvents.contains(event) {
+                        action = "/usr/bin/notifyutil -p \(notification).displays"
+                    } else if event == "window_minimized" || event == "window_deminimized" {
+                        action = "/usr/bin/notifyutil -p \(notification)"
+                    } else if event == "window_focused", focusToken != nil {
                         let focus = notification + ".window-focused"
                         action = "/usr/bin/notifyutil -z 0 -s \(focus) \"$YABAI_WINDOW_ID\" -p \(focus)"
                     } else if event == "window_title_changed" {
                         action = "/usr/bin/notifyutil -p \(notification).window-title-changed"
-                    } else { action = "/usr/bin/notifyutil -p \(channel)" }
+                    } else { action = "/usr/bin/notifyutil -p \(notification).events" }
                     guard !stopped, current == generation else { throw CancellationError() }
                     let label = "yabai-menu-\(event)"
                     if signals.contains(where: { $0.label == label && $0.event == event && $0.action == action }) { continue }
@@ -404,7 +417,7 @@ final class YabaiClient {
     }
     func scheduleMoveRefresh() { deferRefresh(.windows) }
 
-    func deferRefresh(_ scope: RefreshScope) {
+    func deferRefresh(_ scope: RefreshScope, windowChange: Bool = false) {
         guard !stopped, !displaySleeping else { return }
         if case .focus = scope {
             requestRevision += 1
@@ -413,17 +426,22 @@ final class YabaiClient {
         } else if deferredScope != .full {
             deferredScope = scope
         }
-        noteDeferredActivity()
+        // A completed window change can also cover a pending focus or move refresh.
+        let expedite = windowChange && !deferredWindowChange
+        if windowChange { deferredWindowChange = true }
+        noteDeferredActivity(reschedule: expedite)
     }
 
-    private func noteDeferredActivity() {
+    private func noteDeferredActivity(reschedule: Bool = false) {
         lastActivity = DispatchTime.now().uptimeNanoseconds
         if deferredSince == nil { deferredSince = lastActivity }
-        scheduleDeferredWork()
+        if reschedule { rescheduleDeferredWork() }
+        else { scheduleDeferredWork() }
     }
 
     func resumeDeferredAfterMouseUp() {
         guard !leftButtonDown() else { return }
+        onMouseUp?()
         windowEvents?.resumeAfterMouseUp()
         rescheduleDeferredWork()
     }
@@ -441,7 +459,7 @@ final class YabaiClient {
         quietTask = Task { [weak self] in
             while let self, !stopped, !displaySleeping, current == generation, !Task.isCancelled {
                 let now = DispatchTime.now().uptimeNanoseconds
-                let delay = deferredScope != nil || (deferredFocus != nil && delayAutomaticFocus)
+                let delay = !deferredWindowChange && (deferredScope != nil || (deferredFocus != nil && delayAutomaticFocus))
                     ? Self.quietPeriod : 0
                 let quiet = now &- lastActivity, waited = now &- first
                 let wait: UInt64
@@ -453,6 +471,7 @@ final class YabaiClient {
                     guard refreshTask == nil else { return }
                     let focus = deferredFocus, scope = deferredScope
                     deferredFocus = nil; deferredScope = nil; deferredSince = nil
+                    deferredWindowChange = false
                     if let scope {
                         refresh(focus != nil ? .full : scope, automatic: true)
                     } else if let focus {
@@ -532,6 +551,7 @@ final class YabaiClient {
             // A full snapshot covers every deferred event recorded so far.
             quietTask?.cancel(); quietTask = nil
             deferredFocus = nil; deferredScope = nil; deferredSince = nil
+            deferredWindowChange = false
             hasFullSnapshot = false
         }
         enqueueRefresh(requestedScope, automatic: automatic)

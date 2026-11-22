@@ -68,6 +68,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
             }
             let next = YabaiClient(path: path, delayAutomaticFocus: settings.delayAutomaticFocus)
             client = next
+            next.onMouseUp = { [weak self] in self?.floatingBars.finishNativeDrags() }
             focusAction = { [weak next] space, window in next?.focus(space: space, window: window) }
             next.onUpdate = { [weak self, weak next] snapshot, status in
                 guard let self, self.client === next else { return }
@@ -108,7 +109,13 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         if menuAnchorObservers.isEmpty {
             for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification] {
                 menuAnchorObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                    guard let window = note.object as? NSWindow, window.level == .statusBar else { return }
+                    guard let window = note.object as? NSWindow else { return }
+                    if note.name == NSWindow.didMoveNotification, window is FloatingBarPanel {
+                        Task { @MainActor in
+                            if NSEvent.pressedMouseButtons & 1 == 0 { self?.floatingBars.finishNativeDrags() }
+                        }
+                    }
+                    guard window.level == .statusBar else { return }
                     Task { @MainActor in self?.scheduleMenuAnchorUpdate() }
                 })
             }

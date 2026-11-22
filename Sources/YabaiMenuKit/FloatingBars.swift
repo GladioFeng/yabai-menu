@@ -25,14 +25,15 @@ struct BarScreen: Equatable {
         }
     }
 
-    private func bounds(includingMenuBar: Bool) -> NSRect {
+    private func bounds(includingMenuBar: Bool, includingDock: Bool) -> NSRect {
+        if includingDock { return screenFrame }
         var bounds = visibleFrame.insetBy(dx: 8, dy: 8)
         if includingMenuBar { bounds.size.height = screenFrame.maxY - bounds.minY }
         return bounds
     }
 
-    func frame(size: NSSize, position: NSPoint, includingMenuBar: Bool = false) -> NSRect {
-        let bounds = bounds(includingMenuBar: includingMenuBar)
+    func frame(size: NSSize, position: NSPoint, includingMenuBar: Bool = false, includingDock: Bool = false) -> NSRect {
+        let bounds = bounds(includingMenuBar: includingMenuBar, includingDock: includingDock)
         let width = min(size.width, max(1, bounds.width)), height = min(size.height, max(1, bounds.height))
         let x = position.x.isFinite ? min(1, max(0, position.x)) : 0.5
         let y = position.y.isFinite ? min(1, max(0, position.y)) : 1
@@ -40,8 +41,8 @@ struct BarScreen: Equatable {
                       y: bounds.minY + (bounds.height - height) * y, width: width, height: height)
     }
 
-    func position(for frame: NSRect, includingMenuBar: Bool = false) -> NSPoint {
-        let bounds = bounds(includingMenuBar: includingMenuBar)
+    func position(for frame: NSRect, includingMenuBar: Bool = false, includingDock: Bool = false) -> NSPoint {
+        let bounds = bounds(includingMenuBar: includingMenuBar, includingDock: includingDock)
         let x = bounds.width > frame.width ? (frame.minX - bounds.minX) / (bounds.width - frame.width) : 0.5
         let y = bounds.height > frame.height ? (frame.minY - bounds.minY) / (bounds.height - frame.height) : 1
         return NSPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
@@ -58,9 +59,18 @@ final class FloatingBars {
         var screen: BarScreen
         var position = NSPoint(x: 0.5, y: 1)
         var includesMenuBar = false
+        var includesDock = false
         func updateLevel(floating: Bool) {
             let menuBottom = min(screen.visibleFrame.maxY, screen.screenFrame.maxY - NSStatusBar.system.thickness)
-            let level: NSWindow.Level = floating && panel.frame.maxY > menuBottom ? .init(rawValue: NSWindow.Level.statusBar.rawValue + 1) : .floating
+            let level: NSWindow.Level
+            if floating && panel.frame.maxY > menuBottom {
+                level = .init(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+            } else if floating && (panel.frame.minY < screen.visibleFrame.minY ||
+                                  panel.frame.minX < screen.visibleFrame.minX || panel.frame.maxX > screen.visibleFrame.maxX ||
+                                  panel.frame.minY <= screen.screenFrame.minY ||
+                                  panel.frame.minX <= screen.screenFrame.minX || panel.frame.maxX >= screen.screenFrame.maxX) {
+                level = .init(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+            } else { level = .floating }
             if panel.level != level { panel.level = level }
         }
         init(screen: BarScreen) {
@@ -105,7 +115,8 @@ final class FloatingBars {
                 if let saved = defaults.dictionary(forKey: "floatingPositions")?[screen.key] as? [String: Double],
                    let x = saved["x"], let y = saved["y"], x.isFinite, y.isFinite {
                     host.position = NSPoint(x: x, y: y)
-                    host.includesMenuBar = saved["boundsVersion"] == 2
+                    host.includesMenuBar = saved["boundsVersion"] == 2 || saved["boundsVersion"] == 3
+                    host.includesDock = saved["boundsVersion"] == 3
                 }
                 hosts[screen.id] = host
             }
@@ -121,7 +132,8 @@ final class FloatingBars {
             if host.panel.hasShadow != shadow { host.panel.hasShadow = shadow }
             var bounded = settings
             bounded.density = .custom
-            bounded.customWidth = Int(min(settings.width, max(40, screen.visibleFrame.width - 16 - handleWidth - horizontal * 2)))
+            let availableWidth = settings.effectivePlacement == .floating && host.includesDock ? screen.screenFrame.width : screen.visibleFrame.width - 16
+            bounded.customWidth = Int(min(settings.width, max(40, availableWidth - handleWidth - horizontal * 2)))
             host.bar.configure(snapshot, settings: bounded,
                                enabled: status.mode == .live || status.mode == .limited,
                                height: CGFloat(settings.floatingHeight), display: screen.index, icon: icon)
@@ -136,11 +148,12 @@ final class FloatingBars {
                 guard let self, let host else { return }
                 // Keep old normalized positions unchanged until the user actually moves the bar.
                 host.includesMenuBar = true
-                host.position = host.screen.position(for: host.panel.frame, includingMenuBar: true)
-                host.panel.setFrame(host.screen.frame(size: host.panel.frame.size, position: host.position, includingMenuBar: true), display: true)
+                host.includesDock = true
+                host.position = host.screen.position(for: host.panel.frame, includingDock: true)
+                host.panel.setFrame(host.screen.frame(size: host.panel.frame.size, position: host.position, includingDock: true), display: true)
                 host.updateLevel(floating: true)
                 var positions = defaults.dictionary(forKey: "floatingPositions") ?? [:]
-                positions[host.screen.key] = ["x": host.position.x, "y": host.position.y, "boundsVersion": 2]
+                positions[host.screen.key] = ["x": host.position.x, "y": host.position.y, "boundsVersion": 3]
                 defaults.set(positions, forKey: "floatingPositions")
             }
             host.handle.didEndInteraction = { [weak self] in self?.onDragFinished?() }
@@ -152,7 +165,9 @@ final class FloatingBars {
             if host.panel.collectionBehavior != behavior { host.panel.collectionBehavior = behavior }
             let size = NSSize(width: host.bar.frame.width + handleWidth + horizontal * 2, height: host.bar.frame.height + vertical * 2)
             let position = settings.effectivePlacement == .docked ? NSPoint(x: 0.5, y: 1) : host.position
-            let frame = screen.frame(size: size, position: position, includingMenuBar: settings.placement == .floating && host.includesMenuBar)
+            let frame = screen.frame(size: size, position: position,
+                                     includingMenuBar: settings.placement == .floating && host.includesMenuBar,
+                                     includingDock: settings.placement == .floating && host.includesDock)
             if host.panel.frame != frame { host.panel.setFrame(frame, display: true) }
             host.updateLevel(floating: settings.placement == .floating)
             host.backdrop.frame = NSRect(origin: .zero, size: frame.size)
@@ -161,6 +176,10 @@ final class FloatingBars {
             if status.mode == .suspended { host.panel.orderOut(nil) }
             else if !host.panel.isVisible { host.panel.orderFrontRegardless() }
         }
+    }
+
+    func finishNativeDrags() {
+        for host in hosts.values { host.handle.finishNativeDrag() }
     }
 
     func close() {
@@ -189,6 +208,7 @@ final class BarDragHandle: NSView {
     var didEndInteraction: (() -> Void)?
     var isDragging: Bool { start != nil }
     private var moved = false
+    private var nativeTracking = false
     private var start: (pointer: NSPoint, origin: NSPoint)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -200,9 +220,10 @@ final class BarDragHandle: NSView {
         }
         setAccessibilityLabel(locked ? "Floating bar position locked" : "Drag floating bar")
     }
-    func beginDrag(at point: NSPoint) {
+    func beginDrag(at point: NSPoint, native: Bool = false) {
         guard !locked, let window else { return }
         moved = false
+        nativeTracking = native
         start = (point, window.frame.origin)
     }
     func drag(to point: NSPoint) {
@@ -216,20 +237,52 @@ final class BarDragHandle: NSView {
     func endDrag() {
         guard start != nil else { return }
         start = nil
+        nativeTracking = false
         let didMove = moved
         moved = false
         if didMove { didDrag?() }
         didEndInteraction?()
     }
+    func finishNativeDrag() {
+        guard nativeTracking, let start else { return }
+        nativeTracking = false
+        guard let window else { endDrag(); return }
+        // AppKit's cached frame lags native dragging; read the final server position once.
+        guard let number = CGWindowID(exactly: window.windowNumber), number != 0,
+              let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, number) as? [[String: Any]],
+              let info = windows.first,
+              (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == number,
+              (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ProcessInfo.processInfo.processIdentifier,
+              let dictionary = info[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
+              [bounds.minX, bounds.minY, bounds.width, bounds.height].allSatisfy(\.isFinite),
+              bounds.width > 0, bounds.height > 0,
+              let top = NSScreen.screens.first?.frame.maxY else {
+            // Keep the previous position if the final server frame is unavailable.
+            moved = false
+            window.setFrameOrigin(start.origin)
+            endDrag()
+            return
+        }
+        window.setFrameOrigin(NSPoint(x: bounds.minX, y: top - bounds.maxY))
+        moved = window.frame.origin != start.origin
+        endDrag()
+    }
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
-        beginDrag(at: window.convertPoint(toScreen: event.locationInWindow))
+        let native = event.timestamp > 0 && NSEvent.pressedMouseButtons & 1 != 0
+        beginDrag(at: window.convertPoint(toScreen: event.locationInWindow), native: native)
+        if nativeTracking {
+            window.level = .init(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+            window.performDrag(with: event)
+        }
     }
     override func mouseDragged(with event: NSEvent) {
-        guard let window else { return }
+        guard !nativeTracking, let window else { return }
         drag(to: window.convertPoint(toScreen: event.locationInWindow))
     }
     override func mouseUp(with event: NSEvent) {
+        if nativeTracking { finishNativeDrag(); return }
         if let window { drag(to: window.convertPoint(toScreen: event.locationInWindow)) }
         endDrag()
     }
