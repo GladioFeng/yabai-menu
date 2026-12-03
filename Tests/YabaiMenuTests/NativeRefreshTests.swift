@@ -13,6 +13,7 @@ final class NativeRefreshTests: XCTestCase {
         var focusedDisplay = 1
         var single: [String: Any]?
         var failQueries = false
+        var visibleSpaces: Set<Int> = [1, 2]
         var holdNextFocus = false
         var releaseFocus: CheckedContinuation<Void, Never>?
         var holdNextWindows = false
@@ -28,6 +29,11 @@ final class NativeRefreshTests: XCTestCase {
             calls.append(args)
             if args.contains("signal") { return Data("[]".utf8) }
             if failQueries { throw MenuError.message("Fixture query failure") }
+            if args.count == 5, args[1] == "window", args.suffix(2).elementsEqual(["--toggle", "float"]),
+               let index = windows.firstIndex(where: { $0["id"] as? Int == Int(args[2]) }) {
+                windows[index]["is-floating"] = windows[index]["is-floating"] as? Bool != true
+                return Data()
+            }
             let object: Any
             if args.contains("--windows") {
                 if let position = args.firstIndex(of: "--window") {
@@ -41,7 +47,7 @@ final class NativeRefreshTests: XCTestCase {
                 object = (1...2).map { index -> [String: Any] in
                     ["id": index, "index": index, "label": "Work", "display": index, "type": "bsp",
                      "windows": windows.filter { $0["space"] as? Int == index }.compactMap { $0["id"] as? Int },
-                     "has-focus": focusedDisplay == index, "is-visible": true]
+                     "has-focus": focusedDisplay == index, "is-visible": visibleSpaces.contains(index)]
                 }
             } else {
                 object = (1...2).map { ["id": $0 + 100, "index": $0, "uuid": "test-\($0)", "has-focus": focusedDisplay == $0] }
@@ -88,6 +94,94 @@ final class NativeRefreshTests: XCTestCase {
         }
         native.update(try XCTUnwrap(client.snapshot).windows)
         await waitFor { backend.registered == [123] }
+    }
+
+    func testOrderOutHistoryUsesExistingReadsAndIgnoresSpaceSwitchInFlight() async {
+        let backend = Backend()
+        let client = client(backend)
+        await start(client)
+        backend.calls.removeAll()
+        backend.windows[1]["is-visible"] = false
+        client.refresh()
+        await waitFor { client.snapshot?.orderedOutWindowIDs == [11] }
+        XCTAssertEqual(backend.queryCalls.count, 3, "Learning must not query yabai again")
+
+        backend.windows[1]["is-visible"] = true
+        client.refresh()
+        await waitFor { client.snapshot?.orderedOutWindowIDs.isEmpty == true }
+        backend.windows[1]["is-visible"] = false
+        backend.holdNextWindows = true
+        var misclassifiedWindow = false
+        client.onUpdate = { state, _ in
+            if state?.orderedOutWindowIDs.contains(11) == true { misclassifiedWindow = true }
+        }
+        client.refresh()
+        await waitFor { backend.releaseWindows != nil }
+        backend.visibleSpaces = [2]
+        backend.windows[0]["is-visible"] = false
+        client.handleActiveSpaceChange()
+        backend.releaseWindows?.resume()
+        backend.releaseWindows = nil
+        await waitFor { client.snapshot?.spaces.first?.visible == false }
+        XCTAssertFalse(misclassifiedWindow, "An in-flight Space switch must not create new suppression history")
+        await client.stop()
+    }
+
+    func testTrayModeChangeRefreshesHiddenWindowWithOneBatch() async {
+        let backend = Backend()
+        var down = false
+        let client = client(backend, leftButtonDown: { down })
+        await start(client)
+        backend.calls.removeAll()
+        client.handleApplicationPolicyChange(pid: 999, from: .regular, to: .accessory)
+        client.handleApplicationPolicyChange(pid: 123, from: .regular, to: .regular)
+        try? await Task.sleep(nanoseconds: YabaiClient.quietPeriod + 40_000_000)
+        XCTAssertTrue(backend.queryCalls.isEmpty, "An unrelated app or unchanged policy must not refresh")
+
+        backend.windows[1]["is-visible"] = false
+        down = true
+        client.handleApplicationPolicyChange(pid: 123, from: .regular, to: .accessory)
+        try? await Task.sleep(nanoseconds: YabaiClient.quietPeriod + 40_000_000)
+        XCTAssertTrue(backend.queryCalls.isEmpty, "A policy change must respect drag protection")
+        client.handleApplicationPolicyChange(pid: 123, from: .regular, to: .accessory)
+        down = false
+        client.resumeDeferredAfterMouseUp()
+        await waitFor { client.snapshot?.orderedOutWindowIDs == [11] }
+        XCTAssertEqual(backend.queryCalls.count, 3, "Repeated notifications share one full refresh")
+
+        backend.windows[1]["is-visible"] = true
+        client.handleApplicationPolicyChange(pid: 123, from: .accessory, to: .regular)
+        await waitFor { client.snapshot?.orderedOutWindowIDs.isEmpty == true }
+        XCTAssertEqual(backend.queryCalls.count, 6, "Reopening the retained window also refreshes once")
+        await client.stop()
+    }
+
+    func testFloatToggleRejectsStaleFocusAndRefreshesTheToggledWindow() async {
+        let backend = Backend()
+        let client = client(backend)
+        await start(client)
+        XCTAssertEqual(client.snapshot?.focusedWindow?.id, 10)
+        backend.windows[0]["has-focus"] = false
+        backend.windows[1]["has-focus"] = true
+        backend.windows[1]["space"] = 2
+        backend.windows[1]["display"] = 2
+        backend.focusedDisplay = 2
+        backend.calls.removeAll()
+
+        client.perform(.toggleFloat(window: 10, pid: 123))
+        await waitFor { client.snapshot?.focusedWindow?.id == 11 && client.status.actionError != nil }
+        XCTAssertFalse(backend.calls.contains { $0.contains("--toggle") })
+
+        backend.calls.removeAll()
+        client.perform(.toggleFloat(window: 11, pid: 123))
+        await waitFor { client.snapshot?.focusedWindow?.floating == true }
+        XCTAssertNil(client.status.actionError)
+        XCTAssertEqual(Array(backend.calls.prefix(2)), [
+            ["-m", "query", "--windows", "id,pid", "--window"],
+            ["-m", "window", "11", "--toggle", "float"]
+        ])
+        XCTAssertEqual(backend.calls.filter { $0.contains("--toggle") }.count, 1)
+        await client.stop()
     }
 
     func testFocusNotificationPatchesLocallyAndClearsPreviousFocus() async {

@@ -16,21 +16,83 @@ final class SettingsTests: XCTestCase {
         XCTAssertFalse(AppSettings(defaults: defaults).delayAutomaticFocus)
     }
 
+    func testVerticalFloatingPreferenceAppliesOnlyToFloatingPlacement() throws {
+        let suite = "test.yabai-menu.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var settings = AppSettings(defaults: defaults)
+        XCTAssertFalse(settings.floatingVertical)
+        XCTAssertEqual(settings.floatingVerticalWidth, 184)
+        XCTAssertEqual(settings.floatingLabelLength, 12)
+        XCTAssertEqual(settings.floatingLabelAlignment, .left)
+        defaults.set("compact", forKey: "displayDensity")
+        XCTAssertEqual(AppSettings(defaults: defaults).floatingVerticalWidth, 180)
+        settings.floatingVertical = true
+        settings.floatingVerticalWidth = 265
+        settings.floatingLabelLength = 3
+        settings.floatingLabelAlignment = .right
+        for placement in AppSettings.Placement.allCases {
+            settings.placement = placement
+            settings.save(to: defaults)
+            let saved = AppSettings(defaults: defaults)
+            XCTAssertTrue(saved.floatingVertical)
+            XCTAssertEqual(saved.usesVerticalFloatingBar, placement == .floating)
+            XCTAssertEqual(saved.floatingVerticalWidth, 265)
+            XCTAssertEqual(saved.floatingLabelLength, 3)
+            XCTAssertEqual(saved.floatingLabelAlignment, .right)
+        }
+        defaults.set(900, forKey: "floatingVerticalWidth")
+        defaults.set(0, forKey: "floatingLabelLength")
+        defaults.set("invalid", forKey: "floatingLabelAlignment")
+        let clamped = AppSettings(defaults: defaults)
+        XCTAssertEqual(clamped.floatingVerticalWidth, 400)
+        XCTAssertEqual(clamped.floatingLabelLength, 1)
+        XCTAssertEqual(clamped.floatingLabelAlignment, .left)
+    }
+
     @MainActor
     func testPreviewHeightFitsActualBarInsteadOfReservingMaximum() throws {
         guard ProcessInfo.processInfo.environment["YABAI_MENU_UI_TESTS"] == "1" else { throw XCTSkip("AppKit session required") }
         _ = NSApplication.shared
         let access = LoginItemAccess(status: { .notRegistered }, setEnabled: { _ in }, openSettings: {})
+        func orientationControl(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == "Stack Spaces vertically" { return button }
+            return view.subviews.lazy.compactMap(orientationControl).first
+        }
         for (height, padding) in [(32, 3), (64, 12)] {
             var settings = AppSettings()
             settings.placement = .floating; settings.floatingHeight = height; settings.barVerticalPadding = padding
             let controller = SettingsWindowController(settings: settings, loginAccess: access)
             controller.window?.contentView?.layoutSubtreeIfNeeded()
             XCTAssertEqual(controller.previewContainer.frame.height, CGFloat(height + padding * 2))
+            let floatingTab = try XCTUnwrap(controller.tabs.tabViewItems.first { $0.label == "Floating" }?.view)
+            let orientation = try XCTUnwrap(orientationControl(in: floatingTab))
+            var changed: AppSettings?
+            controller.onChange = { changed = $0 }
+            orientation.performClick(nil)
+            controller.window?.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertEqual(changed?.floatingVertical, true)
+            XCTAssertGreaterThan(controller.previewContainer.frame.height, CGFloat(height + padding * 2))
+            XCTAssertLessThanOrEqual(controller.previewContainer.frame.height, 208)
+            XCTAssertTrue(controller.richPreview.cells.contains { $0.spaceName != nil })
+            controller.verticalWidth.doubleValue = 256
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(controller.verticalWidth.action), to: controller.verticalWidth.target, from: controller.verticalWidth))
+            XCTAssertEqual(changed?.floatingVerticalWidth, 256)
+            XCTAssertEqual(controller.richPreview.frame.width, 256)
+            controller.labelAlignment.selectItem(at: 2)
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(controller.labelAlignment.action), to: controller.labelAlignment.target, from: controller.labelAlignment))
+            XCTAssertEqual(changed?.floatingLabelAlignment, .right)
             controller.placement.selectItem(at: 0)
             XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(controller.placement.action), to: controller.placement.target, from: controller.placement))
             controller.window?.contentView?.layoutSubtreeIfNeeded()
             XCTAssertEqual(controller.previewContainer.frame.height, 24)
+            XCTAssertFalse(orientation.isEnabled)
+            XCTAssertFalse(controller.verticalWidth.isEnabled)
+            XCTAssertFalse(controller.labelAlignment.isEnabled)
+            XCTAssertEqual(orientation.state, .on)
+            controller.placement.selectItem(at: 2)
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(controller.placement.action), to: controller.placement.target, from: controller.placement))
+            XCTAssertEqual(changed?.usesVerticalFloatingBar, true)
             controller.close()
         }
     }

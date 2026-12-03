@@ -5,17 +5,27 @@ import XCTest
 
 @MainActor
 final class DisplayTests: XCTestCase {
-    private func state(focused: Int = 4, visible: [Int] = [1, 4], x: Double = 0, excludingPID: Int32? = nil) throws -> Snapshot {
-        let spaces: [[String: Any]] = (1...6).map {
-            ["id": $0 + 10, "index": $0, "label": "Long Space Name \($0)", "display": $0 < 4 ? 1 : 2,
-             "type": "bsp", "has-focus": $0 == focused, "is-visible": visible.contains($0)]
+    private func state(focused: Int = 4, visible: [Int] = [1, 4], x: Double = 0, excludingPID: Int32? = nil,
+                       labels: [Int: String] = [:], extraApps: [String] = []) throws -> Snapshot {
+        let spaces = (1...6).map { index -> [String: Any] in
+            let label = labels[index] ?? "Long Space Name \(index)"
+            return ["id": index + 10, "index": index, "label": label, "display": index < 4 ? 1 : 2,
+                    "type": "bsp", "has-focus": index == focused, "is-visible": visible.contains(index)]
         }
-        let windows: [[String: Any]] = [1, 4].map { index -> [String: Any] in
+        var windows: [[String: Any]] = [1, 4].map { index -> [String: Any] in
             let frame: [String: Double] = ["x": x + Double(index)]
             return ["id": index + 100, "pid": index + 1000, "app": "App \(index)", "title": "Window \(index)",
              "display": index == 1 ? 1 : 2, "space": index, "has-focus": index == focused,
              "is-floating": true, "is-sticky": false, "is-hidden": false, "is-minimized": false,
              "stack-index": 0, "frame": frame]
+        }
+        for (offset, app) in extraApps.enumerated() {
+            var window = windows[0]
+            window["id"] = 1000 + offset
+            window["pid"] = 2000 + offset
+            window["app"] = app
+            window["has-focus"] = false
+            windows.append(window)
         }
         return try Snapshot(spaces: JSONSerialization.data(withJSONObject: spaces),
                             windows: JSONSerialization.data(withJSONObject: windows),
@@ -72,6 +82,100 @@ final class DisplayTests: XCTestCase {
             (bar.subviews[index] as? NSButton)?.performClick(nil)
             XCTAssertEqual(selected, cell.target)
         }
+    }
+
+    func testVerticalSpacesKeepIconTargetsAndFitShortScreens() throws {
+        _ = NSApplication.shared
+        var settings = AppSettings()
+        settings.placement = .floating
+        settings.floatingVertical = true
+        settings.spaceName = .label
+        settings.windowScope = .hidden
+        let snapshot = try state()
+        let bar = WidgetBarView()
+        let full = try XCTUnwrap(bar.prepare(snapshot, settings: settings, display: 2, verticalLimit: 400))
+        let labels = full.cells.indices.filter { full.cells[$0].spaceName != nil }
+        XCTAssertEqual(labels.map { full.cells[$0].target }, (11...16).map(BarTarget.space))
+        XCTAssertEqual(labels.map { full.frames[$0].minX }, Array(repeating: 2, count: 6))
+        XCTAssertTrue(zip(labels, labels.dropFirst()).allSatisfy { full.frames[$0].minY > full.frames[$1].maxY })
+        XCTAssertEqual(full.separators.count, 2)
+        bar.apply(full) { _ in nil }
+        var selected: BarTarget?
+        bar.onSelect = { selected = $0 }
+        for (index, cell) in full.cells.enumerated() {
+            let frame = full.frames[index]
+            XCTAssertEqual(bar.cell(at: NSPoint(x: frame.midX, y: frame.midY))?.target, cell.target)
+            (bar.subviews[index] as? NSButton)?.performClick(nil)
+            XCTAssertEqual(selected, cell.target)
+            if case .window = cell.target { XCTAssertEqual(frame.maxX, full.size.width - 2, accuracy: 0.01) }
+        }
+        let compact = try XCTUnwrap(bar.prepare(snapshot, settings: settings, display: 2, verticalLimit: 110))
+        XCTAssertEqual(compact.size.width, full.size.width)
+        XCTAssertLessThanOrEqual(compact.size.height, 110)
+        XCTAssertEqual(compact.cells.filter { $0.spaceName != nil }.map(\.target), [.space(11), .space(14)])
+        XCTAssertTrue(compact.cells.contains { $0.group == "overflow" && $0.target == .menu })
+        XCTAssertTrue(compact.frames.allSatisfy { NSRect(origin: .zero, size: compact.size).contains($0) })
+        let withoutIcon = try XCTUnwrap(bar.prepare(try state(excludingPID: 1004), settings: settings, display: 2, verticalLimit: 400))
+        XCTAssertEqual(withoutIcon.size, full.size, "Refreshing icons must not resize the vertical bar")
+        settings.floatingVerticalWidth = 120
+        settings.fontSize = 24; settings.iconSize = 32; settings.spaceWindowLayout = .text
+        let narrow = try XCTUnwrap(bar.prepare(snapshot, settings: settings, height: 32, display: 2, verticalLimit: 400))
+        XCTAssertTrue(narrow.cells.contains { $0.target == .window(104, 14) },
+                      "Truncating a long label is preferable to losing the focused app icon")
+
+        settings.floatingVerticalWidth = 360
+        settings.floatingLabelLength = 2
+        settings.spaceName = .numberAndLabel
+        let unicode = try state(labels: [4: "🧑🏽‍🔬科学", 5: "   "])
+        let wide = try XCTUnwrap(bar.prepare(unicode, settings: settings, display: 2, verticalLimit: 400))
+        XCTAssertEqual(wide.size.width, 360)
+        XCTAssertEqual(wide.cells.first { $0.target == .space(14) }?.text, "[4: 🧑🏽‍🔬科]")
+        XCTAssertEqual(wide.cells.first { $0.target == .space(14) }?.marksTextTruncation, false)
+        XCTAssertEqual(wide.cells.first { $0.target == .space(15) }?.text, "5")
+        settings.density = .custom; settings.customWidth = 1000
+        let horizontal = try XCTUnwrap(bar.prepare(unicode, settings: settings, display: 2))
+        XCTAssertEqual(horizontal.cells.first { $0.target == .space(14) }?.text, "[4: 🧑🏽‍🔬科学]")
+    }
+
+    func testNarrowVerticalSpaceShowsWhichAppIconsWereHidden() throws {
+        _ = NSApplication.shared
+        var settings = AppSettings()
+        settings.placement = .floating
+        settings.floatingVertical = true
+        settings.floatingVerticalWidth = 64
+        settings.spaceName = .label
+        settings.spaceWindowLayout = .off
+        settings.windowScope = .hidden
+        let snapshot = try state(focused: 1, extraApps: (1...9).map { "Mock \($0)" })
+        let bar = WidgetBarView()
+        let compact = try XCTUnwrap(bar.prepare(snapshot, settings: settings, display: 1, verticalLimit: 400))
+        let marker = try XCTUnwrap(compact.cells.firstIndex { $0.text == "…" && $0.target == .menu })
+        XCTAssertEqual(compact.cells[marker].group, "space-11")
+        XCTAssertTrue(compact.cells[marker].tooltip.contains("9 more app icons"))
+        XCTAssertTrue(compact.cells[marker].tooltip.contains("Mock 1"))
+        XCTAssertTrue(compact.cells.contains { $0.target == .window(101, 11) })
+        XCTAssertEqual(compact.frames[marker].maxX, 62, accuracy: 0.01)
+        XCTAssertFalse(compact.cells.contains { $0.group == "overflow" }, "Per-row hidden items must not appear twice")
+        bar.apply(compact) { _ in nil }
+        XCTAssertTrue(bar.subviews[marker].toolTip?.contains("Mock 1") == true)
+        var selected: BarTarget?
+        bar.onSelect = { selected = $0 }
+        (bar.subviews[marker] as? NSButton)?.performClick(nil)
+        XCTAssertEqual(selected, .menu)
+
+        var crowdedSettings = settings
+        crowdedSettings.fontSize = 24; crowdedSettings.iconSize = 32; crowdedSettings.spaceIconGap = 16
+        crowdedSettings.spaceWindowLayout = .icon; crowdedSettings.layoutIconSize = 32
+        let crowded = try XCTUnwrap(bar.prepare(snapshot, settings: crowdedSettings, height: 64, display: 1, verticalLimit: 600))
+        let firstSpace = crowded.cells.filter { $0.group == "space-11" }
+        let visibleIcons = firstSpace.filter { $0.window != nil }.count
+        XCTAssertTrue(firstSpace.contains { $0.text == "…" && $0.tooltip.contains("\(10 - visibleIcons) more app icons") })
+        XCTAssertTrue(crowded.frames.allSatisfy { NSRect(origin: .zero, size: crowded.size).contains($0) })
+
+        settings.floatingVerticalWidth = 400
+        let wide = try XCTUnwrap(bar.prepare(snapshot, settings: settings, display: 1, verticalLimit: 400))
+        XCTAssertFalse(wide.cells.contains { $0.text == "…" && $0.target == .menu })
+        XCTAssertEqual(wide.cells.filter { $0.group == "space-11" && $0.window != nil }.count, 10)
     }
 
     func testDisplayFocusKeepsUnchangedDrawingAndReusesIcons() throws {
@@ -645,6 +749,58 @@ final class DisplayTests: XCTestCase {
             XCTAssertEqual(host.panel.frame.maxY, visible.maxY - 8)
             XCTAssertEqual(host.panel.level, .floating)
         }
+    }
+
+    func testVerticalFloatingBarRemembersItsOwnPositionAndTopHandle() throws {
+        guard ProcessInfo.processInfo.environment["YABAI_MENU_UI_TESTS"] == "1" else { throw XCTSkip("AppKit session required") }
+        _ = NSApplication.shared
+        let frame = NSRect(x: 0, y: 0, width: 800, height: 460)
+        let screen = BarScreen(id: 101, index: 1, key: "orientation", visibleFrame: frame.insetBy(dx: 0, dy: 12), screenFrame: frame)
+        let suite = "test.yabai-menu.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set([screen.key: ["x": 0.25, "y": 0.5]], forKey: "floatingPositions")
+        let bars = FloatingBars(defaults: defaults, screens: { _ in [screen] })
+        defer { bars.close() }
+        var settings = AppSettings()
+        settings.placement = .floating
+        let snapshot = try state()
+        func update() {
+            bars.update(snapshot, settings: settings, status: ConnectionStatus(mode: .live),
+                        icon: { _ in nil }, menu: { _ in nil }, select: { _ in })
+        }
+        update()
+        let host = try XCTUnwrap(bars.hosts[101])
+        let horizontal = host.panel.frame
+        settings.floatingVertical = true
+        update()
+        XCTAssertEqual(host.panel.frame.maxX, screen.visibleFrame.maxX - 8, accuracy: 1)
+        XCTAssertEqual(host.handle.frame.minY, host.bar.frame.maxY, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(host.handle.frame.maxY, host.panel.frame.height)
+        host.handle.beginDrag(at: .zero)
+        host.handle.drag(to: NSPoint(x: -100, y: -55))
+        host.handle.endDrag()
+        let vertical = host.panel.frame
+        XCTAssertNotNil(defaults.dictionary(forKey: "floatingVerticalPositions")?[screen.key])
+        settings.floatingVertical = false
+        update()
+        XCTAssertEqual(host.panel.frame, horizontal)
+        settings.floatingVertical = true
+        update()
+        XCTAssertEqual(host.panel.frame.minX, vertical.minX, accuracy: 1)
+        XCTAssertEqual(host.panel.frame.maxY, vertical.maxY, accuracy: 1)
+        settings.hideEmptySpaces = true
+        update()
+        XCTAssertLessThan(host.panel.frame.height, vertical.height)
+        XCTAssertEqual(host.panel.frame.maxY, vertical.maxY, accuracy: 1)
+        settings.floatingVerticalWidth = 300
+        update()
+        XCTAssertEqual(host.bar.frame.width, 300)
+        XCTAssertEqual(host.panel.frame.maxY, vertical.maxY, accuracy: 1)
+        settings.placement = .docked
+        update()
+        XCTAssertTrue(host.handle.isHidden)
+        XCTAssertEqual(host.bar.frame.height, CGFloat(settings.floatingHeight))
     }
 
     func testFloatingBarReachesActualScreenMenuStrip() throws {

@@ -6,6 +6,7 @@ import notify
 
 enum YabaiAction: Equatable {
     case focus(spaceID: Int?, window: Int?)
+    case toggleFloat(window: Int, pid: Int32)
     case rename(spaceID: Int, label: String)
     case move(spaceID: Int, offset: Int)
     case create(anchorID: Int)
@@ -46,6 +47,8 @@ final class YabaiClient {
     private var tokens: [Int32] = []
     private var notificationsReady = false
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var observesSystem = false
+    private var applicationPolicyObservers: [pid_t: (NSRunningApplication, NSKeyValueObservation)] = [:]
     private var daemonMonitor: DaemonMonitor?
     private var observesWindows = false
     private var focusToken: Int32?
@@ -73,6 +76,7 @@ final class YabaiClient {
     private var pendingRefresh: RefreshScope?
     private var pendingRefreshIsAutomatic = false
     private var requestRevision = 0
+    private var spaceRevision = 0
     private var hasFullSnapshot = false
     private struct NativeTitle {
         let pid: pid_t
@@ -133,6 +137,7 @@ final class YabaiClient {
     func start(observeSystem: Bool = true) {
         guard stopped else { return }
         stopped = false
+        observesSystem = observeSystem
         if observeSystem {
             if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp, handler: { [weak self] _ in
                 Task { @MainActor in self?.resumeDeferredAfterMouseUp() }
@@ -149,9 +154,7 @@ final class YabaiClient {
                 Task { @MainActor in self?.handleAppNotification(note) }
             }
             observers.append((workspace, activation))
-            observe(workspace, NSWorkspace.activeSpaceDidChangeNotification) { [weak self] in
-                self?.deferRefresh(.full, windowChange: true)
-            }
+            observe(workspace, NSWorkspace.activeSpaceDidChangeNotification) { [weak self] in self?.handleActiveSpaceChange() }
             for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                          NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
                 observe(workspace, name) { [weak self] in self?.scheduleRefresh() }
@@ -203,6 +206,34 @@ final class YabaiClient {
         guard pid != lastActivatedPID else { return }
         lastActivatedPID = pid
         scheduleFocusRefresh(nil)
+    }
+
+    private func updateApplicationPolicyObservers(_ windows: [Window]) {
+        let pids = Set(windows.lazy.filter(\.canSupplyBarIcon).map(\.pid))
+        for pid in Array(applicationPolicyObservers.keys) where !pids.contains(pid) || applicationPolicyObservers[pid]?.0.isTerminated == true {
+            if let (app, observation) = applicationPolicyObservers.removeValue(forKey: pid) {
+                // AppKit must be able to unregister the live application from its notification table.
+                withExtendedLifetime(app) { observation.invalidate() }
+            }
+        }
+        for pid in pids where applicationPolicyObservers[pid] == nil {
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { continue }
+            // Tray apps can order out persistent windows while changing to accessory mode.
+            let observation = app.observe(\.activationPolicy, options: [.old, .new]) { [weak self] app, change in
+                guard let from = change.oldValue, let to = change.newValue else { return }
+                Task { @MainActor [weak self, weak app] in
+                    guard let self, let app, self.applicationPolicyObservers[pid]?.0 === app else { return }
+                    self.handleApplicationPolicyChange(pid: pid, from: from, to: to)
+                }
+            }
+            applicationPolicyObservers[pid] = (app, observation)
+        }
+    }
+
+    func handleApplicationPolicyChange(pid: pid_t, from: NSApplication.ActivationPolicy, to: NSApplication.ActivationPolicy) {
+        guard from != to, from == .regular || to == .regular,
+              snapshot?.windows.contains(where: { $0.pid == pid && $0.canSupplyBarIcon }) == true else { return }
+        scheduleRefresh()
     }
 
     func requestWindowObservationAccess() {
@@ -417,6 +448,11 @@ final class YabaiClient {
     }
     func scheduleMoveRefresh() { deferRefresh(.windows) }
 
+    func handleActiveSpaceChange() {
+        spaceRevision &+= 1
+        deferRefresh(.full, windowChange: true)
+    }
+
     func deferRefresh(_ scope: RefreshScope, windowChange: Bool = false) {
         guard !stopped, !displaySleeping else { return }
         if case .focus = scope {
@@ -570,7 +606,7 @@ final class YabaiClient {
                 let automatic = pendingRefreshIsAutomatic
                 pendingRefresh = nil
                 let scope = hasFullSnapshot ? requested : .full
-                let revision = requestRevision, titleRevision = nativeTitleRevision
+                let revision = requestRevision, titleRevision = nativeTitleRevision, spaceAtStart = spaceRevision
                 if automatic, holdAutomaticRefresh(scope, revision: revision) { continue }
                 do {
                     var next: Snapshot
@@ -618,8 +654,12 @@ final class YabaiClient {
                     }
                     if scope == .windows, pendingRefresh == .full { continue }
                     guard !stopped, !displaySleeping, current == generation, !Task.isCancelled else { return }
+                    if let previous = snapshot, scope == .full || scope == .windows {
+                        next.rememberOrderedOutWindows(from: previous, learn: scope == .full && spaceAtStart == spaceRevision)
+                    }
                     if scope == .full {
                         hasFullSnapshot = true
+                        if observesSystem { updateApplicationPolicyObservers(next.windows) }
                         if observesWindows {
                             subscriptionsConfirmed = false
                             windowEvents?.update(next.windows)
@@ -759,6 +799,21 @@ final class YabaiClient {
             _ = try await run(path, args)
             try check()
         }
+        if case .toggleFloat(let window, let pid) = action {
+            struct Focus: Decodable {
+                let id: Int
+                let pid: Int32
+            }
+            // The bar may still show the previous focus during the existing refresh delay.
+            try check()
+            let data = try await run(path, ["-m", "query", "--windows", "id,pid", "--window"])
+            let focused = try Snapshot.decode(Focus.self, from: data)
+            guard focused.id == window, focused.pid == pid else {
+                throw MenuError.message("The focused window changed. Click its layout icon again.")
+            }
+            try await send(["-m", "window", String(window), "--toggle", "float"])
+            return
+        }
         // Space indices change after swaps and deletion; resolve a stable ID immediately before acting.
         try check()
         let data = try await run(path, ["-m", "query", "--spaces"])
@@ -771,6 +826,7 @@ final class YabaiClient {
             return space
         }
         switch action {
+        case .toggleFloat: break
         case .focus(let id, let window):
             if let id {
                 let space = try target(id)
@@ -856,6 +912,9 @@ final class YabaiClient {
         debounce?.cancel()
         debounce = nil
         windowEvents?.stop()
+        observesSystem = false
+        for (_, observation) in applicationPolicyObservers.values { observation.invalidate() }
+        applicationPolicyObservers.removeAll()
         observesWindows = false
         subscriptionsFailed = false
         daemonMonitor?.stop()

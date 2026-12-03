@@ -45,6 +45,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     let iconSize = NSPopUpButton()
     let width = NSSlider(value: 280, minValue: 120, maxValue: 1000, target: nil, action: nil)
     let widthLabel = NSTextField(labelWithString: "280 pt")
+    let verticalWidth = NSSlider(value: 184, minValue: Double(AppSettings.floatingVerticalWidthRange.lowerBound),
+                                 maxValue: Double(AppSettings.floatingVerticalWidthRange.upperBound), target: nil, action: nil)
+    private let verticalWidthLabel = NSTextField(labelWithString: "")
+    let labelAlignment = NSPopUpButton()
     let previewHint = NSTextField(labelWithString: "Example preview")
     let tabs = NSTabView()
     let layout = NSButton(checkboxWithTitle: "Show focused window layout", target: nil, action: nil)
@@ -105,6 +109,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         width.isContinuous = true
         width.target = self; width.action = #selector(displayChanged(_:))
         width.setAccessibilityLabel("Custom menu-bar width")
+        verticalWidth.doubleValue = Double(settings.floatingVerticalWidth)
+        verticalWidth.isContinuous = true
+        verticalWidth.target = self; verticalWidth.action = #selector(displayChanged(_:))
+        verticalWidth.setAccessibilityLabel("Vertical bar content width")
+        labelAlignment.addItems(withTitles: ["Left", "Center", "Right"])
+        labelAlignment.selectItem(at: AppSettings.NameAlignment.allCases.firstIndex(of: settings.floatingLabelAlignment)!)
+        labelAlignment.target = self; labelAlignment.action = #selector(displayChanged(_:))
         placement.addItems(withTitles: ["Menu bar", "Per-display top bar", "Floating · per display"])
         placement.selectItem(at: AppSettings.Placement.allCases.firstIndex(of: settings.effectivePlacement)!)
         barBackdrop.addItems(withTitles: ["Frosted glass", "Solid", "None"])
@@ -136,6 +147,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         let widthControl = NSStackView(views: [width, widthLabel])
         widthControl.orientation = .horizontal
         width.widthAnchor.constraint(equalToConstant: 225).isActive = true
+        let verticalWidthControl = NSStackView(views: [verticalWidth, verticalWidthLabel])
+        verticalWidthControl.orientation = .horizontal
+        verticalWidth.widthAnchor.constraint(equalToConstant: 225).isActive = true
         func label(_ title: String) -> NSTextField { NSTextField(labelWithString: title) }
         func toggle(_ title: String, _ key: WritableKeyPath<AppSettings, Bool>) -> NSButton {
             let button = NSButton(checkboxWithTitle: title, target: self, action: #selector(displayChanged(_:)))
@@ -218,6 +232,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         ])
         let floatingGrid = NSGridView(views: [
             [label("Placement"), placement],
+            [label("Orientation"), toggle("Stack Spaces vertically", \.floatingVertical)],
+            [label("Vertical width"), verticalWidthControl],
+            [label("Label characters"), number(\.floatingLabelLength, values: Array(AppSettings.floatingLabelLengthRange))],
+            [label("Name alignment"), labelAlignment],
             [label("Content height"), number(\.floatingHeight, values: Array(24...64), suffix: " pt")],
             [label("Window opacity"), number(\.floatingOpacity, values: Array(stride(from: 20, through: 100, by: 5)), suffix: "%")],
             [label("Backdrop"), barBackdrop],
@@ -270,7 +288,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         colorNote.widthAnchor.constraint(equalToConstant: 464).isActive = true
         let resetColors = NSButton(title: "Use System Colors", target: self, action: #selector(resetColors))
         let colorPanel = NSStackView(views: [colorsGrid, resetColors, colorNote])
-        let floatingNote = NSTextField(wrappingLabelWithString: "Drag the left handle to move a floating bar; positions are saved per screen. Padding adds to content height. Glass tint affects only the background; Window opacity also fades text. Solid stays opaque. None disables the bar shadow.")
+        let floatingNote = NSTextField(wrappingLabelWithString: "Drag the dotted handle, at the left of a horizontal bar or the top of a vertical bar. Each layout remembers its position on each screen. Glass tint affects only the background; Window opacity also fades text. Solid stays opaque. None disables the bar shadow.")
         floatingNote.font = .systemFont(ofSize: 11); floatingNote.textColor = .secondaryLabelColor
         floatingNote.widthAnchor.constraint(equalToConstant: 464).isActive = true
         let floating = NSStackView(views: [floatingGrid, floatingNote])
@@ -357,6 +375,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         value.windowScope = AppSettings.WindowScope.allCases[windowScope.indexOfSelectedItem]
         value.iconSize = iconSize.selectedItem?.tag ?? 16
         value.customWidth = min(1000, max(120, Int(width.doubleValue.rounded())))
+        value.floatingVerticalWidth = Int(verticalWidth.doubleValue.rounded())
+        value.floatingLabelAlignment = AppSettings.NameAlignment.allCases[labelAlignment.indexOfSelectedItem]
         value.showLayout = layout.state == .on
         value.delayAutomaticFocus = focusRefreshDelay.indexOfSelectedItem == 1
         value.layoutStyle = AppSettings.LayoutStyle.allCases[windowLayout.indexOfSelectedItem]
@@ -385,6 +405,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         numbers[\.floatingHeight]?.isEnabled = floating
         numbers[\.floatingOpacity]?.isEnabled = floating
         toggles[\.floatingLocked]?.isEnabled = value.effectivePlacement == .floating
+        toggles[\.floatingVertical]?.isEnabled = value.effectivePlacement == .floating
+        verticalWidth.isEnabled = value.usesVerticalFloatingBar
+        verticalWidthLabel.stringValue = "\(value.floatingVerticalWidth) pt"
+        numbers[\.floatingLabelLength]?.isEnabled = value.usesVerticalFloatingBar && value.spaceName != .number
+        labelAlignment.isEnabled = value.usesVerticalFloatingBar
         toggles[\.floatingAboveFullscreen]?.isEnabled = floating
         barBackdrop.isEnabled = floating
         numbers[\.barBackgroundOpacity]?.isEnabled = floating && value.barBackdrop == .glass
@@ -404,8 +429,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         let vertical = floating ? CGFloat(value.barVerticalPadding) : 0
         previewSettings.density = .custom
         previewSettings.customWidth = Int(min(value.width, 464 - horizontal * 2))
+        previewSettings.floatingVerticalWidth = min(value.floatingVerticalWidth, Int(464 - horizontal * 2))
         richPreview.appearance = floating ? value.colorPreset.appearance : nil
-        richPreview.configure(state, settings: previewSettings, height: floating ? CGFloat(value.floatingHeight) : 24, display: value.spaceScope == .focusedDisplay ? state.focusedSpace?.display : nil, icon: loadIcon)
+        richPreview.configure(state, settings: previewSettings, height: floating ? CGFloat(value.floatingHeight) : 24,
+                              display: value.spaceScope == .focusedDisplay ? state.focusedSpace?.display : nil,
+                              verticalLimit: value.usesVerticalFloatingBar ? 208 - vertical * 2 : nil, icon: loadIcon)
         richPreview.frame.origin = NSPoint(x: horizontal, y: vertical)
         previewBackdrop.configure(value)
         previewBackdrop.isHidden = !floating || value.barBackdrop == .none

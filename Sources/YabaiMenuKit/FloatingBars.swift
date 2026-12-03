@@ -25,26 +25,29 @@ struct BarScreen: Equatable {
         }
     }
 
-    private func bounds(includingMenuBar: Bool, includingDock: Bool) -> NSRect {
+    fileprivate func bounds(includingMenuBar: Bool, includingDock: Bool) -> NSRect {
         if includingDock { return screenFrame }
         var bounds = visibleFrame.insetBy(dx: 8, dy: 8)
         if includingMenuBar { bounds.size.height = screenFrame.maxY - bounds.minY }
         return bounds
     }
 
-    func frame(size: NSSize, position: NSPoint, includingMenuBar: Bool = false, includingDock: Bool = false) -> NSRect {
+    func frame(size: NSSize, position: NSPoint, includingMenuBar: Bool = false, includingDock: Bool = false, anchorTop: Bool = false) -> NSRect {
         let bounds = bounds(includingMenuBar: includingMenuBar, includingDock: includingDock)
         let width = min(size.width, max(1, bounds.width)), height = min(size.height, max(1, bounds.height))
         let x = position.x.isFinite ? min(1, max(0, position.x)) : 0.5
         let y = position.y.isFinite ? min(1, max(0, position.y)) : 1
+        let offsetY = anchorTop ? max(0, bounds.height * y - height) : (bounds.height - height) * y
         return NSRect(x: bounds.minX + (bounds.width - width) * x,
-                      y: bounds.minY + (bounds.height - height) * y, width: width, height: height)
+                      y: bounds.minY + offsetY, width: width, height: height)
     }
 
-    func position(for frame: NSRect, includingMenuBar: Bool = false, includingDock: Bool = false) -> NSPoint {
+    func position(for frame: NSRect, includingMenuBar: Bool = false, includingDock: Bool = false, anchorTop: Bool = false) -> NSPoint {
         let bounds = bounds(includingMenuBar: includingMenuBar, includingDock: includingDock)
         let x = bounds.width > frame.width ? (frame.minX - bounds.minX) / (bounds.width - frame.width) : 0.5
-        let y = bounds.height > frame.height ? (frame.minY - bounds.minY) / (bounds.height - frame.height) : 1
+        let y: CGFloat
+        if anchorTop && bounds.height > 0 { y = (frame.maxY - bounds.minY) / bounds.height }
+        else { y = bounds.height > frame.height ? (frame.minY - bounds.minY) / (bounds.height - frame.height) : 1 }
         return NSPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
     }
 }
@@ -57,6 +60,7 @@ final class FloatingBars {
         let handle = BarDragHandle()
         let backdrop = BarBackdropView()
         var screen: BarScreen
+        var vertical: Bool?
         var position = NSPoint(x: 0.5, y: 1)
         var includesMenuBar = false
         var includesDock = false
@@ -105,6 +109,8 @@ final class FloatingBars {
                 icon: (Window) -> NSImage?, menu: @escaping (BarTarget) -> NSMenu?, select: @escaping (BarTarget) -> Void) {
         guard settings.effectivePlacement != .menuBar else { close(); return }
         let connected = screens(snapshot)
+        let verticalBar = settings.usesVerticalFloatingBar
+        let positionKey = verticalBar ? "floatingVerticalPositions" : "floatingPositions"
         let ids = Set(connected.map(\.id))
         for id in Array(hosts.keys) where !ids.contains(id) { hosts.removeValue(forKey: id)?.panel.close() }
         for screen in connected {
@@ -112,18 +118,26 @@ final class FloatingBars {
             if let existing = hosts[screen.id] { host = existing; host.screen = screen }
             else {
                 host = Host(screen: screen)
-                if let saved = defaults.dictionary(forKey: "floatingPositions")?[screen.key] as? [String: Double],
+                hosts[screen.id] = host
+            }
+            if host.handle.isDragging { continue }
+            if host.vertical != verticalBar {
+                host.vertical = verticalBar
+                host.position = NSPoint(x: verticalBar ? 1 : 0.5, y: 1)
+                host.includesMenuBar = false
+                host.includesDock = false
+                if let saved = defaults.dictionary(forKey: positionKey)?[screen.key] as? [String: Double],
                    let x = saved["x"], let y = saved["y"], x.isFinite, y.isFinite {
                     host.position = NSPoint(x: x, y: y)
                     host.includesMenuBar = saved["boundsVersion"] == 2 || saved["boundsVersion"] == 3
                     host.includesDock = saved["boundsVersion"] == 3
                 }
-                hosts[screen.id] = host
             }
-            if host.handle.isDragging { continue }
             host.bar.onSelect = select
             host.bar.contextMenu = menu
-            let handleWidth: CGFloat = settings.effectivePlacement == .floating ? 18 : 0
+            let handleSize: CGFloat = settings.effectivePlacement == .floating ? 18 : 0
+            let handleWidth = verticalBar ? 0 : handleSize
+            let handleHeight = verticalBar ? handleSize : 0
             let horizontal = CGFloat(settings.barHorizontalPadding), vertical = CGFloat(settings.barVerticalPadding)
             let appearance = settings.colorPreset.appearance
             if host.panel.appearance?.name != appearance?.name { host.panel.appearance = appearance }
@@ -132,12 +146,19 @@ final class FloatingBars {
             if host.panel.hasShadow != shadow { host.panel.hasShadow = shadow }
             var bounded = settings
             bounded.density = .custom
-            let availableWidth = settings.effectivePlacement == .floating && host.includesDock ? screen.screenFrame.width : screen.visibleFrame.width - 16
-            bounded.customWidth = Int(min(settings.width, max(40, availableWidth - handleWidth - horizontal * 2)))
+            let includesMenuBar = settings.placement == .floating && host.includesMenuBar
+            let includesDock = settings.placement == .floating && host.includesDock
+            let available = screen.bounds(includingMenuBar: includesMenuBar, includingDock: includesDock)
+            bounded.customWidth = Int(min(settings.width, max(40, available.width - handleWidth - horizontal * 2)))
+            if verticalBar {
+                bounded.floatingVerticalWidth = min(settings.floatingVerticalWidth, Int(max(40, available.width - horizontal * 2)))
+            }
             host.bar.configure(snapshot, settings: bounded,
                                enabled: status.mode == .live || status.mode == .limited,
-                               height: CGFloat(settings.floatingHeight), display: screen.index, icon: icon)
-            host.handle.isHidden = handleWidth == 0
+                               height: CGFloat(settings.floatingHeight), display: screen.index,
+                               verticalLimit: verticalBar ? max(1, available.height - handleHeight - vertical * 2) : nil, icon: icon)
+            host.handle.isHidden = handleSize == 0
+            host.handle.verticalBar = verticalBar
             host.handle.locked = settings.floatingLocked
             let contextMenu = menu(.menu)
             host.handle.menu = contextMenu
@@ -149,12 +170,13 @@ final class FloatingBars {
                 // Keep old normalized positions unchanged until the user actually moves the bar.
                 host.includesMenuBar = true
                 host.includesDock = true
-                host.position = host.screen.position(for: host.panel.frame, includingDock: true)
-                host.panel.setFrame(host.screen.frame(size: host.panel.frame.size, position: host.position, includingDock: true), display: true)
+                host.position = host.screen.position(for: host.panel.frame, includingDock: true, anchorTop: verticalBar)
+                host.panel.setFrame(host.screen.frame(size: host.panel.frame.size, position: host.position,
+                                                      includingDock: true, anchorTop: verticalBar), display: true)
                 host.updateLevel(floating: true)
-                var positions = defaults.dictionary(forKey: "floatingPositions") ?? [:]
+                var positions = defaults.dictionary(forKey: positionKey) ?? [:]
                 positions[host.screen.key] = ["x": host.position.x, "y": host.position.y, "boundsVersion": 3]
-                defaults.set(positions, forKey: "floatingPositions")
+                defaults.set(positions, forKey: positionKey)
             }
             host.handle.didEndInteraction = { [weak self] in self?.onDragFinished?() }
             let opacity = CGFloat(settings.floatingOpacity) / 100
@@ -163,15 +185,20 @@ final class FloatingBars {
             if settings.floatingAboveFullscreen { behavior.insert(.fullScreenAuxiliary) }
             // Avoid removing and restoring fullscreen membership on every focus update.
             if host.panel.collectionBehavior != behavior { host.panel.collectionBehavior = behavior }
-            let size = NSSize(width: host.bar.frame.width + handleWidth + horizontal * 2, height: host.bar.frame.height + vertical * 2)
+            let size = NSSize(width: host.bar.frame.width + handleWidth + horizontal * 2,
+                              height: host.bar.frame.height + handleHeight + vertical * 2)
             let position = settings.effectivePlacement == .docked ? NSPoint(x: 0.5, y: 1) : host.position
             let frame = screen.frame(size: size, position: position,
-                                     includingMenuBar: settings.placement == .floating && host.includesMenuBar,
-                                     includingDock: settings.placement == .floating && host.includesDock)
+                                     includingMenuBar: includesMenuBar, includingDock: includesDock, anchorTop: verticalBar)
             if host.panel.frame != frame { host.panel.setFrame(frame, display: true) }
             host.updateLevel(floating: settings.placement == .floating)
             host.backdrop.frame = NSRect(origin: .zero, size: frame.size)
-            host.handle.frame = NSRect(x: horizontal, y: vertical, width: handleWidth, height: host.bar.frame.height)
+            if verticalBar {
+                host.handle.frame = NSRect(x: horizontal, y: host.bar.frame.height + vertical,
+                                           width: host.bar.frame.width, height: handleHeight)
+            } else {
+                host.handle.frame = NSRect(x: horizontal, y: vertical, width: handleWidth, height: host.bar.frame.height)
+            }
             host.bar.frame.origin = NSPoint(x: horizontal + handleWidth, y: vertical)
             if status.mode == .suspended { host.panel.orderOut(nil) }
             else if !host.panel.isVisible { host.panel.orderFrontRegardless() }
@@ -198,6 +225,9 @@ final class FloatingBarPanel: NSPanel {
 
 @MainActor
 final class BarDragHandle: NSView {
+    var verticalBar = false {
+        didSet { if verticalBar != oldValue { needsDisplay = true } }
+    }
     var locked = false {
         didSet {
             if locked != oldValue { window?.invalidateCursorRects(for: self); needsDisplay = true }
@@ -216,7 +246,9 @@ final class BarDragHandle: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.secondaryLabelColor.setFill()
         for offset in [-4.0, 0, 4] {
-            NSBezierPath(ovalIn: NSRect(x: bounds.midX - 1, y: bounds.midY + offset - 1, width: 2, height: 2)).fill()
+            NSBezierPath(ovalIn: NSRect(x: bounds.midX + (verticalBar ? offset : 0) - 1,
+                                       y: bounds.midY + (verticalBar ? 0 : offset) - 1,
+                                       width: 2, height: 2)).fill()
         }
         setAccessibilityLabel(locked ? "Floating bar position locked" : "Drag floating bar")
     }

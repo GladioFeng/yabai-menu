@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // 代码目的：用原生按钮显示可独立点击的 Spaces 和 Process。
 // 代码逻辑：1. 生成窗口布局和分组；2. 按宽度保留焦点并裁减；3. 仅加载可见图标并分发点击。
-// 必需输入：快照、外观设置和动作回调。预期输出：支持宽度调整和右键菜单的单行菜单栏视图。
+// 必需输入：快照、外观设置和动作回调。预期输出：支持右键菜单的横向栏或纵向浮动栏。
 import AppKit
 import CoreText
 
 enum BarTarget: Equatable {
-    case space(Int), window(Int, Int?), create(Int), menu
+    case space(Int), window(Int, Int?), toggleFloat(window: Int, pid: Int32), create(Int), menu
 }
 
 @MainActor
@@ -25,6 +25,12 @@ final class WidgetBarView: NSView {
         var tooltip: String
         var width: CGFloat = 0
         var opacity: CGFloat = 1
+        var hiddenApps: [String] = []
+        var marksTextTruncation = true
+        var isFloatToggle: Bool {
+            if case .toggleFloat = target { return true }
+            return false
+        }
         var currentSpace: Bool {
             if case .space = target { return focus || visible }
             return false
@@ -33,12 +39,13 @@ final class WidgetBarView: NSView {
             // Geometry is not visible unless it changes the order of the resulting cells.
             a.hasSameDrawing(as: b) && a.spaceName == b.spaceName && a.target == b.target
                 && a.group == b.group && a.isProcess == b.isProcess && a.display == b.display
-                && a.tooltip == b.tooltip && a.window?.focused == b.window?.focused
+                && a.tooltip == b.tooltip && a.window?.focused == b.window?.focused && a.hiddenApps == b.hiddenApps
         }
         func hasSameDrawing(as other: Self) -> Bool {
             text == other.text && symbol == other.symbol
                 && focus == other.focus && visible == other.visible && currentSpace == other.currentSpace
                 && opacity == other.opacity && window?.id == other.window?.id && window?.pid == other.window?.pid
+                && marksTextTruncation == other.marksTextTruncation
         }
     }
     struct RenderState: Equatable {
@@ -46,6 +53,7 @@ final class WidgetBarView: NSView {
         let settings: AppSettings
         let omitted: Int
         let height: CGFloat
+        let verticalLimit: CGFloat?
         let enabled: Bool
     }
     struct Layout {
@@ -73,20 +81,22 @@ final class WidgetBarView: NSView {
     }
 
     func configure(_ snapshot: Snapshot, settings: AppSettings,
-                   enabled: Bool = true, height: CGFloat = 24, display: Int? = nil, icon: (Window) -> NSImage?) {
-        if let layout = prepare(snapshot, settings: settings, enabled: enabled, height: height, display: display) {
+                   enabled: Bool = true, height: CGFloat = 24, display: Int? = nil,
+                   verticalLimit: CGFloat? = nil, icon: (Window) -> NSImage?) {
+        if let layout = prepare(snapshot, settings: settings, enabled: enabled, height: height, display: display, verticalLimit: verticalLimit) {
             apply(layout, icon: icon)
         }
     }
 
     // Prepare without touching the visible frame while the native slot catches up.
     func prepare(_ snapshot: Snapshot, settings: AppSettings,
-                 enabled: Bool = true, height: CGFloat = 24, display: Int? = nil) -> Layout? {
+                 enabled: Bool = true, height: CGFloat = 24, display: Int? = nil, verticalLimit: CGFloat? = nil) -> Layout? {
         let height = max(20, height)
         let iconSize = min(CGFloat(settings.iconSize), height - 4)
         let layoutSize = min(CGFloat(settings.layoutIconSize), height - 4)
         let content = WidgetContent(snapshot: snapshot, settings: settings, display: display)
-        let limit = max(1, Int(settings.width / 10))
+        let widthBudget = verticalLimit == nil ? settings.width : Double(settings.floatingVerticalWidth)
+        let limit = max(1, Int(widthBudget / 10))
         func bounded<T>(_ items: [T], count: Int? = nil, focused: (T) -> Bool) -> [T] {
             let priorities = Set(items.indices.filter { focused(items[$0]) })
             var indices = Set(items.indices.prefix(max(0, count ?? limit)))
@@ -96,9 +106,9 @@ final class WidgetBarView: NSView {
             }
             return indices.sorted().map { items[$0] }
         }
-        func short(_ string: String, count: Int) -> String {
+        func short(_ string: String, count: Int, suffix: String = "…") -> String {
             let clean = string.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return clean.count > count ? String(clean.prefix(count)) + "…" : clean
+            return clean.count > count ? String(clean.prefix(count)) + suffix : clean
         }
         func layoutSymbol(_ layout: String) -> String {
             layout == "float" ? "macwindow.on.rectangle" : (layout == "stack" ? "square.stack.3d.up" : "rectangle.split.2x2")
@@ -120,12 +130,18 @@ final class WidgetBarView: NSView {
         }
         var rows = [Cell]()
         var omitted = 0
-        let groups = bounded(content.groups, focused: { $0.space.visible })
-        omitted += content.groups.count - groups.count
+        let rowLimit = verticalLimit.map { max(1, Int($0 / height)) }
+        let groups = bounded(content.groups, count: rowLimit, focused: { $0.space.visible })
+        omitted = content.groups.count - groups.count
+        if verticalLimit != nil && omitted > 0 {
+            let selected = Set(groups.map { $0.space.id })
+            omitted += content.groups.lazy.filter { !selected.contains($0.space.id) }.reduce(0) { $0 + $1.windows.count }
+        }
         var iconBudget = limit
         for group in groups {
             let space = group.space
-            let label = short(space.label, count: 12)
+            let label = short(space.label, count: verticalLimit == nil ? 12 : settings.floatingLabelLength,
+                              suffix: verticalLimit == nil ? "…" : "")
             var name: String
             switch settings.spaceName {
             case .number: name = String(space.index)
@@ -135,11 +151,19 @@ final class WidgetBarView: NSView {
             let spaceName = name
             if space.visible && settings.focusStyle == .brackets { name = "[\(name)]" }
             let id = "space-\(space.id)"
-            rows.append(Cell(text: name, spaceName: spaceName, target: .space(space.id), group: id, focus: group.active,
-                             visible: space.visible, display: space.display, tooltip: "\(space.visible ? "Current Space" : "Space") \(space.index) · \(space.label) · Display \(space.display) · \(space.type). Right-click to manage."))
             let windows = bounded(group.windows, count: iconBudget, focused: \.focused)
-            iconBudget = max(0, iconBudget - windows.count)
-            omitted += group.windows.count - windows.count
+            var labelCell = Cell(text: name, spaceName: spaceName, target: .space(space.id), group: id, focus: group.active,
+                                 visible: space.visible, display: space.display,
+                                 tooltip: "\(space.visible ? "Current Space" : "Space") \(space.index) · \(space.label) · Display \(space.display) · \(space.type). Right-click to manage.",
+                                 marksTextTruncation: verticalLimit == nil)
+            if verticalLimit == nil {
+                iconBudget = max(0, iconBudget - windows.count)
+                omitted += group.windows.count - windows.count
+            } else if windows.count < group.windows.count {
+                let candidates = Set(windows.map(\.id))
+                labelCell.hiddenApps = group.windows.filter { !candidates.contains($0.id) }.map(\.app)
+            }
+            rows.append(labelCell)
             rows += windows.map { windowCell($0, space: space, group: id, active: group.active) }
         }
         let sticky = bounded(content.sticky, focused: \.focused)
@@ -156,12 +180,23 @@ final class WidgetBarView: NSView {
             }
             let process = bounded(content.process, focused: \.focused)
             omitted += content.process.count - process.count
-            rows += process.map { windowCell($0, space: nil, group: "process-\($0.id)", process: true) }
+            rows += process.flatMap { window -> [Cell] in
+                let group = "process-\(window.id)"
+                var app = windowCell(window, space: nil, group: group, process: true)
+                guard let symbol = app.symbol, window.focused,
+                      display == nil || (window.display ?? snapshot.spaces.first { $0.index == window.space }?.display) == display
+                else { return [app] }
+                app.symbol = nil
+                let action = window.floating ? "Tile focused window" : "Float focused window"
+                return [app, Cell(text: "", symbol: symbol, target: .toggleFloat(window: window.id, pid: window.pid),
+                                  group: group, focus: true, display: app.display, isProcess: true,
+                                  tooltip: "\(action) · \(window.app)")]
+            }
             if process.isEmpty {
                 rows.append(Cell(text: settings.processOnlyIcon ? "" : "Desktop", symbol: "app.dashed", target: .menu, group: "desktop", isProcess: true, tooltip: "No windows in the selected Process scope"))
             }
         }
-        let state = RenderState(cells: rows, settings: settings, omitted: omitted, height: height, enabled: enabled)
+        let state = RenderState(cells: rows, settings: settings, omitted: omitted, height: height, verticalLimit: verticalLimit, enabled: enabled)
         guard state != renderedState else { return nil }
         var regularFont = font(settings: settings, height: height), boldFont = font(settings: settings, height: height, bold: true)
         func measure(_ cell: Cell) -> CGFloat {
@@ -175,10 +210,14 @@ final class WidgetBarView: NSView {
             }
             return ceil(label) + (cell.window == nil ? 0 : iconSize) + (cell.symbol == nil ? 0 : layoutSize + 1) + (cell.window == nil ? 6 : 2)
         }
-        func overflow() -> Cell {
-            var cell = Cell(text: "+\(omitted)", target: .menu, group: "overflow", tooltip: "\(omitted) additional items · Open the full menu")
+        func overflow(_ count: Int) -> Cell {
+            var cell = Cell(text: "+\(count)", target: .menu, group: "overflow", tooltip: "\(count) additional items · Open the full menu")
             cell.width = measure(cell)
             return cell
+        }
+        if let verticalLimit {
+            return verticalLayout(state, maximumHeight: verticalLimit, regularFont: regularFont, boldFont: boldFont,
+                                  measure: measure, overflow: overflow)
         }
         var groupGap = CGFloat(settings.groupSpacing), iconGap = CGFloat(settings.spaceIconGap)
         var displayGap = CGFloat(settings.displayGap)
@@ -198,7 +237,7 @@ final class WidgetBarView: NSView {
             items.reduce(4) { $0 + $1.width } + zip(items, items.dropFirst()).reduce(0) { $0 + gap($1.0, $1.1) }
         }
         for index in rows.indices { rows[index].width = measure(rows[index]) }
-        while total(rows + (omitted > 0 ? [overflow()] : [])) > settings.width {
+        while total(rows + (omitted > 0 ? [overflow(omitted)] : [])) > settings.width {
             if let index = rows.lastIndex(where: { $0.window != nil && $0.window?.focused != true }) {
                 rows.remove(at: index); omitted += 1
             } else if let index = rows.lastIndex(where: { if case .space = $0.target { return !$0.focus && !$0.visible }; return false }) {
@@ -222,11 +261,13 @@ final class WidgetBarView: NSView {
             } else if rows.filter({ $0.window?.focused == true }).count > 1,
                       let index = rows.firstIndex(where: { !$0.isProcess && $0.window?.focused == true }) {
                 rows.remove(at: index); omitted += 1
-            } else if let index = rows.firstIndex(where: { $0.symbol != nil }) {
+            } else if let index = rows.firstIndex(where: { $0.symbol != nil && !$0.isFloatToggle }) {
                 rows[index].symbol = nil; rows[index].width = measure(rows[index])
+            } else if let index = rows.firstIndex(where: \.isFloatToggle) {
+                rows.remove(at: index)
             } else { break }
         }
-        if omitted > 0 { rows.append(overflow()) }
+        if omitted > 0 { rows.append(overflow(omitted)) }
         if rows.isEmpty {
             var fallback = Cell(text: "Yabai", target: .menu, group: "menu", tooltip: "Open all Spaces, windows and settings")
             fallback.width = measure(fallback); rows.append(fallback)
@@ -246,8 +287,8 @@ final class WidgetBarView: NSView {
                 rows.remove(at: index)
             } else if let index = rows.lastIndex(where: { if case .space(let id) = $0.target { return id != content.activeSpace?.id }; return false }) {
                 rows.remove(at: index); omitted += 1
-                if let index = rows.firstIndex(where: { $0.group == "overflow" }) { rows[index] = overflow() }
-                else { rows.append(overflow()) }
+                if let index = rows.firstIndex(where: { $0.group == "overflow" }) { rows[index] = overflow(omitted) }
+                else { rows.append(overflow(omitted)) }
             } else if groupGap > 0 || displayGap > 0 || iconGap > 0 {
                 groupGap = 0; displayGap = 0; iconGap = 0
             } else { break }
@@ -271,8 +312,148 @@ final class WidgetBarView: NSView {
                       size: NSSize(width: x + 2, height: height), regularFont: regularFont, boldFont: boldFont)
     }
 
+    private func verticalLayout(_ state: RenderState, maximumHeight: CGFloat, regularFont: NSFont, boldFont: NSFont,
+                                measure: (Cell) -> CGFloat, overflow: (Int) -> Cell) -> Layout {
+        let settings = state.settings
+        let width = CGFloat(settings.floatingVerticalWidth), innerWidth = width - 4
+        let height = max(1, maximumHeight), edge = min(2, height / 4)
+        let rowHeight = min(state.height, height - edge * 2)
+        let gap = CGFloat(settings.groupSpacing)
+        let sectionGap = settings.displaySeparatorStyle == .none
+            ? CGFloat(settings.displayGap)
+            : CGFloat(settings.displaySeparatorThickness) + CGFloat(settings.displaySeparatorPadding) * 2
+        let minimumLabel: CGFloat = 16
+        var marker = Cell(text: "…", target: .menu, group: "", tooltip: "")
+        marker.width = min(measure(marker), innerWidth - minimumLabel)
+        let iconGap = min(CGFloat(settings.spaceIconGap), max(0, innerWidth - minimumLabel - marker.width))
+        var rows: [[Cell]] = [], footer: [Cell] = []
+        var omitted = state.omitted
+        for var cell in state.cells {
+            cell.width = measure(cell)
+            if case .space = cell.target { rows.append([cell]) }
+            else if let last = rows.indices.last, rows[last][0].group == cell.group { rows[last].append(cell) }
+            else if case .create = cell.target { footer.insert(cell, at: 0) }
+            else { footer.append(cell) }
+        }
+        if rows.isEmpty && footer.isEmpty && omitted == 0 {
+            let menu = Cell(text: "Yabai", target: .menu, group: "menu", tooltip: "Open all Spaces, windows and settings")
+            footer = [menu]
+            footer[0].width = measure(menu)
+        }
+        func widthOf(_ cells: [Cell]) -> CGFloat {
+            cells.reduce(0) { $0 + $1.width } + CGFloat(max(0, cells.count - 1)) * iconGap
+        }
+        for index in rows.indices {
+            var name = rows[index][0]
+            var icons = Array(rows[index].dropFirst())
+            var firstCharacter = name
+            firstCharacter.spaceName = name.spaceName.map { String($0.prefix(1)) }
+            let nameMinimum = min(measure(firstCharacter), innerWidth - marker.width - iconGap)
+            let reserved = max(nameMinimum, min(name.width, innerWidth * 0.55))
+            func trailingWidth() -> CGFloat {
+                let cells = name.hiddenApps.isEmpty ? icons : icons + [marker]
+                return cells.isEmpty ? 0 : widthOf(cells) + iconGap
+            }
+            func hideIcon(at index: Int) {
+                if let window = icons.remove(at: index).window { name.hiddenApps.append(window.app) }
+            }
+            while !icons.isEmpty && trailingWidth() > innerWidth - reserved {
+                if icons.count > 1, let index = icons.lastIndex(where: { $0.window?.focused != true }) {
+                    hideIcon(at: index)
+                } else if trailingWidth() <= innerWidth - nameMinimum {
+                    break
+                } else if let index = icons.lastIndex(where: { !$0.text.isEmpty || $0.symbol != nil }) {
+                    icons[index].text = ""
+                    icons[index].symbol = nil
+                    icons[index].width = measure(icons[index])
+                } else {
+                    hideIcon(at: icons.count - 1)
+                }
+            }
+            name.width = innerWidth - trailingWidth()
+            if !name.hiddenApps.isEmpty {
+                var overflow = marker
+                overflow.group = name.group
+                overflow.display = name.display
+                let apps = Set(name.hiddenApps).sorted()
+                let extra = apps.count > 8 ? ", +\(apps.count - 8) more" : ""
+                overflow.tooltip = "\(name.hiddenApps.count) more app icons: \(apps.prefix(8).joined(separator: ", "))\(extra) · Click to open the full menu"
+                icons.append(overflow)
+            }
+            rows[index] = [name] + icons
+        }
+        func rowGap(after row: [Cell], before next: [Cell]) -> (size: CGFloat, section: Bool) {
+            let section = row[0].display != next[0].display || next[0].spaceName == nil
+            return (section ? sectionGap : gap, section)
+        }
+        func barHeight() -> CGFloat {
+            let footerVisible = !footer.isEmpty || omitted > 0
+            let between = zip(rows, rows.dropFirst()).reduce(CGFloat.zero) {
+                $0 + rowGap(after: $1.0, before: $1.1).size
+            }
+            let footerHeight = footerVisible ? rowHeight + (rows.isEmpty ? 0 : sectionGap) : 0
+            return edge * 2 + CGFloat(rows.count) * rowHeight + between + footerHeight
+        }
+        while barHeight() > height, !rows.isEmpty {
+            let index = rows.lastIndex { !$0[0].visible && !$0[0].focus }
+                ?? rows.lastIndex { !$0[0].focus } ?? rows.count - 1
+            let removed = rows.remove(at: index)
+            omitted += 1 + removed[0].hiddenApps.count + removed.dropFirst().filter { $0.window != nil }.count
+        }
+        while widthOf(footer + (omitted > 0 ? [overflow(omitted)] : [])) > innerWidth, !footer.isEmpty {
+            let floatToggle = footer.firstIndex(where: \.isFloatToggle)
+            let index = footer.lastIndex { cell in
+                if case .create = cell.target { return false }
+                return !cell.isFloatToggle && (cell.window?.focused != true || !cell.text.isEmpty)
+            } ?? floatToggle ?? footer.count - 1
+            if footer[index].window != nil, !footer[index].text.isEmpty {
+                footer[index].text = ""
+                footer[index].width = measure(footer[index])
+            } else {
+                let removed = footer.remove(at: index)
+                if !removed.isFloatToggle && (floatToggle == nil || removed.group != "layout") { omitted += 1 }
+            }
+        }
+        if omitted > 0 {
+            var item = overflow(omitted)
+            item.width = min(item.width, innerWidth)
+            footer.append(item)
+        }
+        let size = NSSize(width: width, height: barHeight())
+        if !footer.isEmpty { rows.append(footer) }
+        var y = size.height - edge - rowHeight
+        var cells: [Cell] = [], frames: [NSRect] = [], backgrounds: [(NSRect, Bool, Bool)] = [], separators: [CGFloat] = []
+        for (index, row) in rows.enumerated() {
+            var x: CGFloat = 2
+            for (column, cell) in row.enumerated() {
+                let frame = NSRect(x: x, y: y, width: cell.width, height: rowHeight)
+                frames.append(frame)
+                cells.append(cell)
+                if row[0].spaceName == nil {
+                    if column > 0, row[column - 1].group == cell.group, let last = backgrounds.popLast() {
+                        backgrounds.append((last.0.union(frame), last.1, last.2))
+                    } else { backgrounds.append((frame, cell.focus, cell.visible)) }
+                }
+                x += cell.width + iconGap
+            }
+            if row[0].spaceName != nil {
+                backgrounds.append((NSRect(x: 2, y: y, width: innerWidth, height: rowHeight), row[0].focus, row[0].visible))
+            }
+            if index + 1 < rows.count {
+                let spacing = rowGap(after: row, before: rows[index + 1])
+                if spacing.section && settings.displaySeparatorStyle != .none { separators.append(y - spacing.size / 2) }
+                y -= spacing.size + rowHeight
+            }
+        }
+        return Layout(state: state, cells: cells, frames: frames, backgrounds: backgrounds, separators: separators,
+                      size: size, regularFont: regularFont, boldFont: boldFont)
+    }
+
     func apply(_ layout: Layout, icon: (Window) -> NSImage?) {
         let settings = layout.state.settings, height = layout.state.height
+        let nameColumnWidth = layout.state.verticalLimit != nil && settings.floatingLabelAlignment != .left
+            ? zip(layout.cells, layout.frames).compactMap { $0.0.spaceName == nil ? nil : $0.1.width }.min()
+            : nil
         let appearanceChanged = self.settings != settings
         let monochromeChanged = self.settings.monochrome != settings.monochrome
         let oldBackgrounds = backgrounds, oldSeparators = displaySeparators
@@ -297,14 +478,18 @@ final class WidgetBarView: NSView {
             let button = reused ? buttons[index] : WidgetButton(frame: layout.frames[index])
             let previous = button.cellInfo
             let textFont = cell.focus || cell.currentSpace ? layout.boldFont : layout.regularFont
+            let nameAlignment = layout.state.verticalLimit != nil && cell.spaceName != nil ? settings.floatingLabelAlignment : .left
+            let nameWidth = cell.spaceName == nil ? nil : nameColumnWidth
             let enabled = layout.state.enabled || cell.target == .menu
             let redraw = !reused || appearanceChanged || previous?.hasSameDrawing(as: cell) != true
                 || button.frame != layout.frames[index] || button.textFont != textFont
-                || button.isEnabled != enabled
+                || button.isEnabled != enabled || button.nameAlignment != nameAlignment || button.nameColumnWidth != nameWidth
             button.cellInfo = cell
             if redraw {
                 if button.frame != layout.frames[index] { button.frame = layout.frames[index] }
                 button.textFont = textFont
+                button.nameAlignment = nameAlignment
+                button.nameColumnWidth = nameWidth
                 button.iconSize = min(CGFloat(settings.iconSize), height - 4)
                 button.layoutSize = min(CGFloat(settings.layoutIconSize), height - 4)
                 if !reused || monochromeChanged || previous?.window?.pid != cell.window?.pid {
@@ -366,10 +551,15 @@ final class WidgetBarView: NSView {
         }
         let separatorColor = settings.separatorColor.withAlphaComponent(0.45)
         separatorColor.setStroke()
-        for x in displaySeparators {
+        for position in displaySeparators {
             let line = NSBezierPath()
-            line.move(to: NSPoint(x: x, y: bounds.height * 0.25))
-            line.line(to: NSPoint(x: x, y: bounds.height * 0.75))
+            if renderedState?.verticalLimit != nil {
+                line.move(to: NSPoint(x: 3, y: position))
+                line.line(to: NSPoint(x: bounds.width - 3, y: position))
+            } else {
+                line.move(to: NSPoint(x: position, y: bounds.height * 0.25))
+                line.line(to: NSPoint(x: position, y: bounds.height * 0.75))
+            }
             line.lineWidth = CGFloat(settings.displaySeparatorThickness)
             line.stroke()
         }
@@ -391,6 +581,8 @@ private final class WidgetButton: NSButton {
     var appIcon: NSImage?
     var stateIcon: NSImage?
     var textFont = NSFont.systemFont(ofSize: 11)
+    var nameAlignment: AppSettings.NameAlignment = .left
+    var nameColumnWidth: CGFloat?
     var textColor = NSColor.labelColor
     var symbolColor = NSColor.labelColor
     var iconSize: CGFloat = 16
@@ -423,32 +615,40 @@ private final class WidgetButton: NSButton {
             drawIcon(symbol, in: NSRect(x: x, y: (bounds.height - layoutSize) / 2, width: layoutSize, height: layoutSize), opacity: opacity)
             x += layoutSize + 1
         }
-        let availableWidth = max(0, bounds.width - x - 1)
+        let availableWidth = max(0, (nameColumnWidth ?? bounds.width) - x - 1)
         guard !cell.text.isEmpty, availableWidth > 0, let context = NSGraphicsContext.current?.cgContext else { return }
         let color = (isEnabled ? textColor : .disabledControlTextColor).withAlphaComponent(opacity)
         let attributes: [NSAttributedString.Key: Any] = [.font: textFont, NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor]
         var line = CTLineCreateWithAttributedString(NSAttributedString(string: cell.text, attributes: attributes))
-        if CTLineGetTypographicBounds(line, nil, nil, nil) > availableWidth {
-            let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
+        var textWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
+        if textWidth > availableWidth {
+            let ellipsis = cell.marksTextTruncation
+                ? CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes)) : nil
             guard let truncated = CTLineCreateTruncatedLine(line, availableWidth, .end, ellipsis) else { return }
             line = truncated
+            textWidth = min(CTLineGetTypographicBounds(line, nil, nil, nil), availableWidth)
         }
         let imageBounds = CTLineGetImageBounds(line, nil)
         let glyphBounds = imageBounds.isNull || imageBounds.isEmpty
             ? CTLineGetBoundsWithOptions(line, .excludeTypographicLeading) : imageBounds
+        let textX: CGFloat
+        switch nameAlignment {
+        case .left: textX = x
+        case .center: textX = x + (availableWidth - textWidth) / 2
+        case .right: textX = x + availableWidth - textWidth
+        }
         // Center visible glyphs like app icons, excluding font padding and the focus underline.
         let baseline = bounds.midY - glyphBounds.midY
         context.saveGState()
         context.clip(to: NSRect(x: x, y: 0, width: availableWidth, height: bounds.height))
         context.textMatrix = .identity
-        context.textPosition = NSPoint(x: x, y: baseline)
+        context.textPosition = NSPoint(x: textX, y: baseline)
         CTLineDraw(line, context)
         context.restoreGState()
         if underline {
-            let width = min(CTLineGetTypographicBounds(line, nil, nil, nil), availableWidth)
             let y = max(1, floor(baseline + glyphBounds.minY - 4))
             color.setFill()
-            NSBezierPath(roundedRect: NSRect(x: x, y: y, width: width, height: 2), xRadius: 1, yRadius: 1).fill()
+            NSBezierPath(roundedRect: NSRect(x: textX, y: y, width: textWidth, height: 2), xRadius: 1, yRadius: 1).fill()
         }
     }
 

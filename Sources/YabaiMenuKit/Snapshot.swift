@@ -44,6 +44,7 @@ struct Window: Decodable, Equatable {
     struct Frame: Decodable, Equatable { let x: Double }
     var layout: String { floating ? "float" : (stackIndex > 0 ? "stack" : "bsp") }
     var state: String { layout + (sticky ? " · sticky" : "") }
+    var canSupplyBarIcon: Bool { subrole != "" && subrole != "AXDialog" && subrole != "AXSystemDialog" }
     enum CodingKeys: String, CodingKey {
         case id, pid, app, title, subrole, display, space, frame
         case focused = "has-focus", visible = "is-visible", floating = "is-floating", sticky = "is-sticky"
@@ -59,6 +60,7 @@ struct Snapshot: Equatable {
     private(set) var displays: [Display]
     private(set) var spaces: [Space]
     var windows: [Window]
+    private(set) var orderedOutWindowIDs: Set<Int> = []
 
     init(spaces: Data, windows: Data, displays: Data? = nil, excludingPID: Int32? = nil) throws {
         let d = try displays.map { try Self.decode([Display].self, from: $0) } ?? []
@@ -90,6 +92,36 @@ struct Snapshot: Equatable {
 
     var focusedSpace: Space? { spaces.first { $0.focused } }
     var focusedWindow: Window? { windows.first { $0.focused && !$0.hidden && !$0.minimized } }
+
+    mutating func rememberOrderedOutWindows(from previous: Snapshot, learn: Bool) {
+        let oldSpaces = Dictionary(uniqueKeysWithValues: previous.spaces.lazy.filter(\.visible).map { ($0.index, $0) })
+        let stableSpaces = Set(spaces.lazy.filter { space in
+            learn && space.visible && oldSpaces[space.index]?.id == space.id && oldSpaces[space.index]?.display == space.display
+        }.map(\.index))
+        guard !stableSpaces.isEmpty || !previous.orderedOutWindowIDs.isEmpty else {
+            orderedOutWindowIDs = []
+            return
+        }
+
+        let oldWindows = Dictionary(uniqueKeysWithValues: previous.windows.map { ($0.id, $0) })
+        let spacesWithVisibleWindows = Set(windows.lazy.filter {
+            $0.canSupplyBarIcon && $0.visible == true && !$0.sticky && !$0.hidden && !$0.minimized
+        }.map(\.space))
+        orderedOutWindowIDs = Set(windows.compactMap { window in
+            guard window.canSupplyBarIcon, window.visible != true, !window.sticky, let old = oldWindows[window.id],
+                  old.pid == window.pid, old.app == window.app else { return nil }
+            if previous.orderedOutWindowIDs.contains(window.id) { return window.id }
+
+            // Two API queries can straddle an empty-Space switch. Require a visible peer from
+            // the same Windows response, or a second observation in the same visible Space.
+            guard window.visible == false, !window.hidden, !window.minimized,
+                  !old.sticky, old.space == window.space, old.display == window.display,
+                  stableSpaces.contains(window.space),
+                  spacesWithVisibleWindows.contains(window.space) || (old.visible == false && !old.hidden && !old.minimized)
+            else { return nil }
+            return window.id
+        })
+    }
 
     // The same identity and membership checks as a-bar's YabaiState.updatingFocus.
     func updatingFocus(_ window: Window) -> Snapshot? {

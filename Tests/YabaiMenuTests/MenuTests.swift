@@ -290,6 +290,43 @@ final class MenuTests: XCTestCase {
     }
 
     @MainActor
+    func testFocusedLayoutIconHasItsOwnClickTargetAndFitsNarrowVerticalBar() throws {
+        _ = NSApplication.shared
+        let bar = WidgetBarView()
+        var settings = AppSettings()
+        settings.spaceScope = .all
+        settings.windowScope = .focused
+        settings.layoutStyle = .icon
+        settings.floatingVerticalWidth = 64
+        var selected: BarTarget?
+        bar.onSelect = { selected = $0 }
+        for (verticalLimit, floating) in [(nil, false), (CGFloat(400), true)] {
+            let state = try snapshot([window(1, focus: true, floating: floating), window(2)])
+            bar.configure(state, settings: settings, display: 1, verticalLimit: verticalLimit) { _ in nil }
+            let app = try XCTUnwrap(bar.cells.firstIndex { $0.target == .window(1, nil) })
+            let toggle = try XCTUnwrap(bar.cells.firstIndex { $0.target == .toggleFloat(window: 1, pid: 0) })
+            XCTAssertEqual(toggle, app + 1)
+            XCTAssertNil(bar.cells[app].symbol)
+            XCTAssertEqual(bar.cells[toggle].symbol, floating ? "macwindow.on.rectangle" : "rectangle.split.2x2")
+            for index in [app, toggle] {
+                let button = try XCTUnwrap(bar.subviews[index] as? NSButton)
+                XCTAssertLessThanOrEqual(button.frame.maxX, bar.bounds.maxX)
+                XCTAssertEqual(bar.cell(at: NSPoint(x: button.frame.midX, y: button.frame.midY))?.target, bar.cells[index].target)
+                button.performClick(nil)
+                XCTAssertEqual(selected, bar.cells[index].target)
+            }
+        }
+        let switched = try snapshot([window(2, space: 4, focus: true)], spaces: [space(1), space(4, focus: true)])
+        bar.configure(switched, settings: settings, display: 1) { _ in nil }
+        XCTAssertFalse(bar.cells.contains(where: \.isFloatToggle))
+        bar.configure(switched, settings: settings, display: 2) { _ in nil }
+        XCTAssertTrue(bar.cells.contains { $0.target == .toggleFloat(window: 2, pid: 0) })
+        settings.windowScope = .hidden
+        bar.configure(switched, settings: settings, display: 2) { _ in nil }
+        XCTAssertFalse(bar.cells.contains(where: \.isFloatToggle))
+    }
+
+    @MainActor
     func testStandaloneBarsHideTheStatusItemAndKeepRecoveryAccess() throws {
         guard ProcessInfo.processInfo.environment["YABAI_MENU_UI_TESTS"] == "1" else { throw XCTSkip("AppKit session required") }
         _ = NSApplication.shared
@@ -734,6 +771,66 @@ final class MenuTests: XCTestCase {
         let reopened = WidgetContent(snapshot: try snapshot([restored]), settings: settings)
         XCTAssertEqual(reopened.groups.flatMap { $0.windows.map(\.id) }, [1])
         XCTAssertEqual(reopened.process.map(\.id), [1])
+    }
+
+    func testObservedOrderOutStaysHiddenAfterLeavingSpaceAndRestoresOnReopen() throws {
+        var closing = window(1)
+        closing["is-visible"] = true
+        var peer = window(2)
+        peer["is-visible"] = true
+        var dialog = window(3, space: 2)
+        dialog["subrole"] = "AXSystemDialog"
+        dialog["is-visible"] = false
+        var normal = window(4, space: 2)
+        normal["is-visible"] = false
+        let initial = try snapshot([closing, peer, dialog, normal])
+        closing["is-visible"] = false
+        var afterClose = try snapshot([closing, peer, dialog, normal])
+        afterClose.rememberOrderedOutWindows(from: initial, learn: true)
+        XCTAssertEqual(afterClose.orderedOutWindowIDs, [1])
+
+        peer["is-visible"] = false
+        normal["is-visible"] = true
+        let changedSpaces = [space(1), space(2, focus: true)]
+        var afterSwitch = try snapshot([closing, peer, dialog, normal], spaces: changedSpaces)
+        afterSwitch.rememberOrderedOutWindows(from: afterClose, learn: true)
+        var settings = AppSettings()
+        settings.spaceScope = .all
+        settings.showSpaceIcons = true
+        settings.windowScope = .all
+        let displayed = WidgetContent(snapshot: afterSwitch, settings: settings)
+        XCTAssertEqual(Set(displayed.groups.flatMap { $0.windows.map(\.id) }), [2, 4])
+        XCTAssertEqual(Set(displayed.process.map(\.id)), [2, 4])
+        XCTAssertEqual(afterSwitch.windows.map(\.id), [1, 2, 3, 4], "The full menu still receives all windows")
+        let initialContent = WidgetContent(snapshot: initial, settings: settings)
+        XCTAssertEqual(initialContent.groups.first { $0.space.index == 2 }?.windows.map(\.id), [4],
+                       "An inactive Space can have a real window, but a system dialog does not add an icon")
+
+        var replacement = closing; replacement["pid"] = 5678
+        var reused = try snapshot([replacement, peer, dialog, normal], spaces: changedSpaces)
+        reused.rememberOrderedOutWindows(from: afterSwitch, learn: true)
+        XCTAssertFalse(reused.orderedOutWindowIDs.contains(1), "A recycled ID must start with no history")
+        closing["is-visible"] = true
+        var reopened = try snapshot([closing, peer, dialog, normal])
+        reopened.rememberOrderedOutWindows(from: afterSwitch, learn: true)
+        XCTAssertTrue(reopened.orderedOutWindowIDs.isEmpty)
+        XCTAssertTrue(WidgetContent(snapshot: reopened, settings: settings).groups.flatMap(\.windows).contains { $0.id == 1 })
+    }
+
+    func testLastWindowNeedsTwoObservationsOnSameVisibleSpace() throws {
+        var last = window(1)
+        last["is-visible"] = true
+        let before = try snapshot([last])
+        last["is-visible"] = false
+        var first = try snapshot([last])
+        first.rememberOrderedOutWindows(from: before, learn: true)
+        XCTAssertTrue(first.orderedOutWindowIDs.isEmpty)
+        var nextSpace = try snapshot([last], spaces: [space(1), space(2, focus: true)])
+        nextSpace.rememberOrderedOutWindows(from: first, learn: true)
+        XCTAssertTrue(nextSpace.orderedOutWindowIDs.isEmpty, "An empty Space switch must not hide a real window")
+        var confirmed = try snapshot([last])
+        confirmed.rememberOrderedOutWindows(from: first, learn: true)
+        XCTAssertEqual(confirmed.orderedOutWindowIDs, [1])
     }
 
     func testWidgetFilteringAndProcessSemantics() throws {

@@ -368,6 +368,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
             let sender = NSMenuItem(); sender.representedObject = id; selectSpace(sender)
         case .window(let id, let space):
             let sender = NSMenuItem(); sender.tag = id; sender.representedObject = space; selectWindow(sender)
+        case .toggleFloat(let window, let pid): client?.perform(.toggleFloat(window: window, pid: pid))
         case .create(let id): client?.perform(.create(anchorID: id))
         case .menu:
             fullMenu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)

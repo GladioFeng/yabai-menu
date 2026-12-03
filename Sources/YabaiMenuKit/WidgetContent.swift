@@ -38,11 +38,11 @@ struct WidgetContent {
             let owner = window.display ?? snapshot.spaces.first(where: { $0.index == window.space })?.display
             return settings.spaceScope != .focusedDisplay || localDisplay == nil || owner == localDisplay
         }
-        let accepted = snapshot.windows.filter { ($0.subrole == nil || ($0.subrole != "" && $0.subrole != "AXDialog")) && onSelectedDisplay($0) }
+        let accepted = snapshot.windows.filter { $0.canSupplyBarIcon && onSelectedDisplay($0) }
         let visibleSpaces = Set(snapshot.spaces.filter(\.visible).map(\.index))
         // Inactive Spaces also report is-visible=false; only reject ordered-out windows on visible Spaces.
         let visible = accepted.filter {
-            !$0.hidden && !$0.minimized &&
+            !$0.hidden && !$0.minimized && !snapshot.orderedOutWindowIDs.contains($0.id) &&
             ($0.visible != false || (!$0.sticky && !visibleSpaces.contains($0.space)))
         }
         let grouped = Dictionary(grouping: visible, by: \.space)

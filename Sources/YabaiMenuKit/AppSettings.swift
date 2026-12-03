@@ -10,6 +10,7 @@ struct AppSettings: Equatable {
     enum BarBackdrop: String, CaseIterable { case glass, solid, none }
     enum SpaceScope: String, CaseIterable { case all, focusedDisplay, hidden }
     enum SpaceName: String, CaseIterable { case number, label, numberAndLabel }
+    enum NameAlignment: String, CaseIterable { case left, center, right }
     enum FocusStyle: String, CaseIterable { case brackets, bold, underline }
     enum DisplaySeparatorStyle: String, CaseIterable { case none, line }
     enum WindowScope: String, CaseIterable { case currentSpace, focused, hidden, all }
@@ -17,6 +18,12 @@ struct AppSettings: Equatable {
     var density: Density = .standard
     var placement: Placement = .menuBar
     var floatingHeight = 32
+    var floatingVertical = false
+    var floatingVerticalWidth = 184
+    var floatingLabelLength = 12
+    var floatingLabelAlignment: NameAlignment = .left
+    static let floatingVerticalWidthRange = 64...400
+    static let floatingLabelLengthRange = 1...24
     var floatingOpacity = 100
     var floatingLocked = false
     var floatingAboveFullscreen = false
@@ -75,6 +82,7 @@ struct AppSettings: Equatable {
     var width: Double { density == .custom ? Double(customWidth) : density.width }
 
     var effectivePlacement: Placement { placement }
+    var usesVerticalFloatingBar: Bool { placement == .floating && floatingVertical }
 
     var resolvedPath: String? {
         if !yabaiPath.isEmpty { return (yabaiPath as NSString).expandingTildeInPath }
@@ -96,6 +104,7 @@ struct AppSettings: Equatable {
         colorPreset = ColorPreset(rawValue: defaults.string(forKey: "colorPreset") ?? "") ?? .system
         spaceScope = SpaceScope(rawValue: defaults.string(forKey: "spaceScope") ?? "") ?? .all
         spaceName = SpaceName(rawValue: defaults.string(forKey: "spaceName") ?? "") ?? .number
+        floatingLabelAlignment = NameAlignment(rawValue: defaults.string(forKey: "floatingLabelAlignment") ?? "") ?? .left
         focusStyle = FocusStyle(rawValue: defaults.string(forKey: "focusStyle") ?? "") ?? .brackets
         windowScope = WindowScope(rawValue: defaults.string(forKey: "windowScope") ?? "") ?? .hidden
         groupSpacing = ["compact": 2, "standard": 4, "relaxed": 8][defaults.string(forKey: "itemSpacing") ?? ""] ?? 4
@@ -120,6 +129,9 @@ struct AppSettings: Equatable {
         for (key, name, range) in Self.numbers where defaults.object(forKey: name) != nil {
             self[keyPath: key] = min(range.upperBound, max(range.lowerBound, defaults.integer(forKey: name)))
         }
+        if defaults.object(forKey: "floatingVerticalWidth") == nil {
+            floatingVerticalWidth = min(floatingVerticalWidth, Int(width))
+        }
         yabaiPath = defaults.string(forKey: "yabaiPath") ?? ""
     }
 
@@ -133,6 +145,7 @@ struct AppSettings: Equatable {
         defaults.set(density.rawValue, forKey: "displayDensity")
         defaults.set(spaceScope.rawValue, forKey: "spaceScope")
         defaults.set(spaceName.rawValue, forKey: "spaceName")
+        defaults.set(floatingLabelAlignment.rawValue, forKey: "floatingLabelAlignment")
         defaults.set(focusStyle.rawValue, forKey: "focusStyle")
         defaults.set(windowScope.rawValue, forKey: "windowScope")
         defaults.set(showLayout, forKey: "showLayout")
@@ -155,6 +168,7 @@ struct AppSettings: Equatable {
         (\.showWindowTitle, ("showWindowTitle", true)), (\.processOnlyIcon, ("processOnlyIcon", false)),
         (\.monochrome, ("monochrome", false)), (\.showBorder, ("showBorder", false)),
         (\.floatingLocked, ("floatingLocked", false)), (\.floatingAboveFullscreen, ("floatingAboveFullscreen", false)),
+        (\.floatingVertical, ("floatingVertical", false)),
         (\.barBorder, ("barBorder", true)), (\.barShadow, ("barShadow", true)),
         (\.delayAutomaticFocus, ("delayAutomaticFocus", true))]
     private static let numbers: [(WritableKeyPath<Self, Int>, String, ClosedRange<Int>)] = [
@@ -166,6 +180,8 @@ struct AppSettings: Equatable {
         (\.unfocusedBrightness, "unfocusedBrightness", 0...100),
         (\.unfocusedBackgroundOpacity, "unfocusedBackgroundOpacity", 0...100), (\.displayGap, "displayGap", 0...64),
         (\.floatingHeight, "floatingHeight", 24...64), (\.floatingOpacity, "floatingOpacity", 20...100),
+        (\.floatingVerticalWidth, "floatingVerticalWidth", floatingVerticalWidthRange),
+        (\.floatingLabelLength, "floatingLabelLength", floatingLabelLengthRange),
         (\.barBackgroundOpacity, "barBackgroundOpacity", 0...100), (\.barCornerRadius, "barCornerRadius", 0...24),
         (\.barHorizontalPadding, "barHorizontalPadding", 0...24), (\.barVerticalPadding, "barVerticalPadding", 0...12)]
 
